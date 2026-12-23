@@ -81,7 +81,7 @@ diff -r "/path/to/project" "/path/to/project.unclobber-20261223-140211"
 | Claude Code logs | `$CLAUDE_CONFIG_DIR` or `~/.claude/projects/**/*.jsonl` | `Write`/`Edit`/`MultiEdit`, `Read` fragments, `Bash` commands and outputs |
 | Claude file history | `~/.claude/file-history/<session>/` mapped by `file-history-snapshot` records | complete pre-edit snapshots |
 | Codex logs | `$CODEX_HOME` or `~/.codex/sessions/**/*.jsonl(.gz)` and `archived_sessions` | `apply_patch` Add/Update/Delete File, shell commands and outputs |
-| Git | HEAD, index, reflog, stash, unreachable trees/objects, sibling worktrees | committed/staged/reflog versions, worktree copies, unnamed loose objects outside totals |
+| Git | HEAD, index, reflog, stash, unreachable trees/objects, sibling worktrees | committed/staged/reflog versions, sibling-worktree copies when the path is otherwise evidenced, unnamed loose objects outside totals |
 | VS Code / Cursor local history | `~/.config/{Code,Cursor,VSCodium,...}/User/History` and VS Code/Cursor server history (Linux paths in v0.1) | saved versions with timestamps |
 | Shell history | `$HISTFILE`, `~/.bash_history`, `~/.zsh_history` | possible cause only (never content) |
 
