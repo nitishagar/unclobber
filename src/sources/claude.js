@@ -65,6 +65,19 @@ function isToolFailure(block, text) {
   return /^<tool_use_error>/.test(String(text || "").trimStart());
 }
 
+function commandNeverRan(text) {
+  const t = String(text || "").trimStart();
+  return /^(?:<tool_use_error>\s*)?(?:The user doesn't want to take this action|Claude requested permissions|Permission to use .* has been denied|Tool use rejected|Command rejected|exec command rejected by user|patch rejected by user|rejected by user)/i.test(t);
+}
+
+function renameOnDisk(r) {
+  try {
+    return !fs.existsSync(r.fromPath) && fs.existsSync(r.path);
+  } catch {
+    return false;
+  }
+}
+
 function readContentFile(file) {
   try {
     const buf = fs.readFileSync(file);
@@ -424,55 +437,59 @@ export function scanClaude({ targetRoot, realRoot, home = os.homedir(), sessionF
           } else if (p.name === "Bash") {
             const failed = isToolFailure(block, text);
             if (failed && p.event) p.event.failed = true;
-            if (failed) continue;
             const pAbsRoot = roots[0];
-            const seenEvents = parseSeenFromBash(p.input?.command, text, p.cwd, pAbsRoot, {
-              ...baseEvent,
-              timestamp: p.timestamp,
-              file: p.file,
-              line: p.line,
-              session: p.session,
-            });
-            events.push(...seenEvents);
-            const readEvent = parseReadLikeBash(p.input?.command, text, p.cwd, pAbsRoot, {
-              ...baseEvent,
-              timestamp: p.timestamp,
-              file: p.file,
-              line: p.line,
-              session: p.session,
-            });
-            if (readEvent) events.push(readEvent);
-            const effects = parseShellEffects(p.input?.command, p.cwd, { home });
-            for (const c of effects.changed) {
-              if (!roots.some((r) => isInside(r, c.path))) continue;
-              events.push({
+            if (!failed) {
+              const seenEvents = parseSeenFromBash(p.input?.command, text, p.cwd, pAbsRoot, {
                 ...baseEvent,
                 timestamp: p.timestamp,
                 file: p.file,
                 line: p.line,
                 session: p.session,
-                cwd: p.cwd,
-                path: c.path,
-                kind: "changed",
-                description: c.description,
-                seq: p.line,
               });
+              events.push(...seenEvents);
+              const readEvent = parseReadLikeBash(p.input?.command, text, p.cwd, pAbsRoot, {
+                ...baseEvent,
+                timestamp: p.timestamp,
+                file: p.file,
+                line: p.line,
+                session: p.session,
+              });
+              if (readEvent) events.push(readEvent);
             }
-            for (const r of effects.renames) {
-              if (!roots.some((root) => isInside(root, r.path))) continue;
-              events.push({
-                ...baseEvent,
-                timestamp: p.timestamp,
-                file: p.file,
-                line: p.line,
-                session: p.session,
-                cwd: p.cwd,
-                path: r.path,
-                fromPath: r.fromPath,
-                kind: "rename",
-                description: r.description,
-                seq: p.line,
-              });
+            if (!(failed && commandNeverRan(text))) {
+              const effects = parseShellEffects(p.input?.command, p.cwd, { home });
+              for (const c of effects.changed) {
+                if (!roots.some((r) => isInside(r, c.path))) continue;
+                events.push({
+                  ...baseEvent,
+                  timestamp: p.timestamp,
+                  file: p.file,
+                  line: p.line,
+                  session: p.session,
+                  cwd: p.cwd,
+                  path: c.path,
+                  kind: "changed",
+                  description: c.description,
+                  seq: p.line,
+                });
+              }
+              for (const r of effects.renames) {
+                if (!roots.some((root) => isInside(root, r.path))) continue;
+                if (failed && !renameOnDisk(r)) continue;
+                events.push({
+                  ...baseEvent,
+                  timestamp: p.timestamp,
+                  file: p.file,
+                  line: p.line,
+                  session: p.session,
+                  cwd: p.cwd,
+                  path: r.path,
+                  fromPath: r.fromPath,
+                  kind: "rename",
+                  description: r.description,
+                  seq: p.line,
+                });
+              }
             }
           } else if (p.event) {
             const failed = isToolFailure(block, text);
@@ -495,4 +512,4 @@ export function scanClaude({ targetRoot, realRoot, home = os.homedir(), sessionF
   };
 }
 
-export { stripReadNumbering };
+export { stripReadNumbering, commandNeverRan };

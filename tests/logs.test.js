@@ -19,7 +19,7 @@ import {
 import { scanProject } from "../src/scan.js";
 import { parseReadLikeBash, scanClaude } from "../src/sources/claude.js";
 import { scanCodex } from "../src/sources/codex.js";
-import { causeMatchesTarget, parseCauses } from "../src/causes.js";
+import { causeMatchesTarget, parseCauses, parseShellEffects } from "../src/causes.js";
 
 const ENV_KEYS = [
   "HOME",
@@ -331,7 +331,7 @@ test("P2 Claude: NotebookEdit emits changed on success and none on failure", () 
   }
 });
 
-test("P2 Claude: a failed sed emits no changed", () => {
+test("P2 Claude: a failed sed emits changed", () => {
   const ws = makeWorkspace();
   try {
     const abs = path.join(ws.project, "src/a.ts");
@@ -342,7 +342,7 @@ test("P2 Claude: a failed sed emits no changed", () => {
       claudeResult("s", "Permission denied", 11, { isError: true }),
     ]);
     const { events } = scanClaudeFixture(ws);
-    assert.equal(events.filter((e) => e.kind === "changed" && e.path === abs).length, 0);
+    assert.equal(events.filter((e) => e.kind === "changed" && e.path === abs).length, 1, "a failed command may still have changed the file");
   } finally {
     cleanup(ws);
   }
@@ -654,6 +654,152 @@ test("P4 Claude: corrupt lines do not abort the file", () => {
     fs.rmSync(path.join(ws.project, "src"), { recursive: true, force: true });
     const j = parseJson(runCli(ws, ["--json", ws.project]).stdout);
     assert.equal(j.counts.full, 2);
+  } finally {
+    cleanup(ws);
+  }
+});
+
+// ---------------------------------------------------------------- Follow-up (L4)
+
+test("F1 Claude: a failed compound sed still emits changed", () => {
+  const ws = makeWorkspace();
+  try {
+    const abs = path.join(ws.project, "src/a.ts");
+    claudeWriteLog(ws, [
+      toolUse("w", "Write", { file_path: abs, content: "v1\n" }, 0, ws.project),
+      claudeResult("w", "ok", 1),
+      toolUse("b", "Bash", { command: "sed -i s/v1/v2/ src/a.ts && npm test" }, 10, ws.project),
+      claudeResult("b", "tests failed", 11, { isError: true }),
+    ]);
+    const { events } = scanClaudeFixture(ws);
+    assert.ok(events.some((e) => e.kind === "changed" && e.path === abs), "a failed command that may have changed the file still emits changed");
+    assert.equal(events.find((e) => e.kind === "bash")?.failed, true);
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test("F2 Claude: a rejected command emits no changed", () => {
+  const ws = makeWorkspace();
+  try {
+    const abs = path.join(ws.project, "src/a.ts");
+    claudeWriteLog(ws, [
+      toolUse("b", "Bash", { command: "sed -i s/v1/v2/ src/a.ts" }, 10, ws.project),
+      claudeResult("b", "The user doesn't want to take this action.", 11, { isError: true }),
+    ]);
+    const { events } = scanClaudeFixture(ws);
+    assert.equal(events.filter((e) => e.kind === "changed").length, 0);
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test("F3 Claude: a failed compound mv emits rename only when src is gone and dest exists", () => {
+  const ws = makeWorkspace();
+  try {
+    const a = path.join(ws.project, "a.ts");
+    const b = path.join(ws.project, "b.ts");
+    writeFiles(ws.project, { "b.ts": "v1\n" });
+    claudeWriteLog(ws, [
+      toolUse("w", "Write", { file_path: a, content: "v1\n" }, 0, ws.project),
+      claudeResult("w", "ok", 1),
+      toolUse("m", "Bash", { command: "mv a.ts b.ts && npm test" }, 10, ws.project),
+      claudeResult("m", "tests failed", 11, { isError: true }),
+    ]);
+    fs.rmSync(a, { force: true });
+    const { events } = scanClaudeFixture(ws);
+    assert.ok(events.some((e) => e.kind === "rename" && e.fromPath === a && e.path === b));
+  } finally {
+    cleanup(ws);
+  }
+  const ws2 = makeWorkspace();
+  try {
+    const a = path.join(ws2.project, "a.ts");
+    writeFiles(ws2.project, { "a.ts": "v1\n" });
+    claudeWriteLog(ws2, [
+      toolUse("m", "Bash", { command: "mv a.ts b.ts && npm test" }, 10, ws2.project),
+      claudeResult("m", "tests failed", 11, { isError: true }),
+    ]);
+    const { events } = scanClaudeFixture(ws2);
+    assert.equal(events.filter((e) => e.kind === "rename").length, 0, "the source still exists, so nothing was renamed");
+  } finally {
+    cleanup(ws2);
+  }
+});
+
+test("F4 Codex: a failed compound sed still emits changed", () => {
+  const ws = makeWorkspace();
+  try {
+    const abs = path.join(ws.project, "src/a.ts");
+    const wrapped = "Exit code: 1\nWall time: 0 seconds\nOutput:\ntests failed\n";
+    writeCodexLog(ws, [
+      codexMeta(ws, 0, "codex-failed-compound"),
+      { timestamp: iso(10), type: "response_item", payload: { type: "function_call", name: "shell", call_id: "c1", arguments: JSON.stringify({ command: ["bash", "-lc", "sed -i s/v1/v2/ src/a.ts && npm test"] }) } },
+      { timestamp: iso(11), type: "response_item", payload: { type: "function_call_output", call_id: "c1", output: wrapped } },
+    ]);
+    const { events } = scanCodexFixture(ws);
+    assert.ok(events.some((e) => e.kind === "changed" && e.path === abs));
+    assert.equal(events.find((e) => e.kind === "bash")?.failed, true);
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test("F5 Codex: a rejected command emits no changed", () => {
+  const ws = makeWorkspace();
+  try {
+    const wrapped = "Exit code: 1\nWall time: 0 seconds\nOutput:\nexec command rejected by user\n";
+    writeCodexLog(ws, [
+      codexMeta(ws, 0, "codex-rejected"),
+      { timestamp: iso(10), type: "response_item", payload: { type: "function_call", name: "shell", call_id: "c1", arguments: JSON.stringify({ command: ["bash", "-lc", "sed -i s/v1/v2/ src/a.ts"] }) } },
+      { timestamp: iso(11), type: "response_item", payload: { type: "function_call_output", call_id: "c1", output: wrapped } },
+    ]);
+    const { events } = scanCodexFixture(ws);
+    assert.equal(events.filter((e) => e.kind === "changed").length, 0);
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test("F6 causes: mv of a directory maps files under the destination", () => {
+  const ws = makeWorkspace();
+  try {
+    const srcDir = path.join(ws.project, "srcdir");
+    fs.mkdirSync(srcDir);
+    fs.mkdirSync(path.join(ws.project, "lib"));
+    const c = parseCauses({ command: "mv srcdir lib", cwd: ws.project, timestamp: 1 }, { home: ws.home });
+    const t = c[0].targets.find((x) => x.path === srcDir);
+    assert.equal(t.movedTo, path.join(ws.project, "lib", "srcdir"));
+    const failed = parseCauses({ command: "mv a.ts b.ts", cwd: ws.project, timestamp: 1, failed: true }, { home: ws.home });
+    assert.equal(failed[0].targets.find((x) => x.path === path.join(ws.project, "a.ts")).movedTo, path.join(ws.project, "b.ts"));
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test("F7 causes: git restore/checkout/stash with explicit paths emit changed", () => {
+  const ws = makeWorkspace();
+  try {
+    const a = path.join(ws.project, "src/a.ts");
+    const b = path.join(ws.project, "src/b.ts");
+    const c = path.join(ws.project, "src/c.ts");
+    assert.ok(parseShellEffects("git restore src/a.ts", ws.project, { home: ws.home }).changed.some((x) => x.path === a));
+    assert.ok(parseShellEffects("git checkout -- src/b.ts", ws.project, { home: ws.home }).changed.some((x) => x.path === b));
+    assert.ok(parseShellEffects("git stash push -- src/c.ts", ws.project, { home: ws.home }).changed.some((x) => x.path === c));
+    const rootFile = path.join(ws.project, "Makefile");
+    for (const cmd of ["git restore Makefile", "git stash push Makefile", "git stash -- Makefile", "git stash -u -- Makefile"]) {
+      assert.ok(parseShellEffects(cmd, ws.project, { home: ws.home }).changed.some((x) => x.path === rootFile), cmd);
+    }
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test("F8 causes: git apply --include emits changed", () => {
+  const ws = makeWorkspace();
+  try {
+    const a = path.join(ws.project, "src/a.ts");
+    assert.ok(parseShellEffects("git apply --include=src/a.ts fix.patch", ws.project, { home: ws.home }).changed.some((x) => x.path === a));
   } finally {
     cleanup(ws);
   }
