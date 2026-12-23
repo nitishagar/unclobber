@@ -2,8 +2,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
+import { isUtf8 } from "node:buffer";
 import { isInside, parseJsonLine, parseTime, resolveMaybeRelative } from "../util.js";
-import { parseReadLikeBash, parseSeenFromBash } from "./claude.js";
+import { parseShellEffects } from "../causes.js";
+import { looksLikeFailure, parseReadLikeBash, parseSeenFromBash } from "./claude.js";
 
 function parsePatchText(text) {
   const lines = String(text || "").replace(/\r\n/g, "\n").split("\n");
@@ -107,7 +109,7 @@ function extractArguments(payload) {
 }
 
 function commandFromPayload(payload) {
-  const direct = payload && (payload.command !== undefined ? payload.command : payload.cmd);
+  const direct = payload && (payload.command !== undefined ? payload.command : payload.cmd !== undefined ? payload.cmd : payload.action?.command !== undefined ? payload.action.command : payload.action?.cmd);
   const args = direct !== undefined ? { command: direct } : extractArguments(payload);
   if (typeof args === "string") return args;
   if (Array.isArray(args.command)) {
@@ -218,13 +220,18 @@ export function scanCodex({ targetRoot, realRoot, home = os.homedir(), sessionFi
     };
   }
   let relevantFiles = 0;
+  let unparsableTotal = 0;
 
   for (const file of files.sort()) {
     let raw;
+    let validUtf8 = true;
     try {
       const buf = fs.readFileSync(file);
-      raw = file.endsWith(".gz") ? zlib.gunzipSync(buf).toString("utf8") : buf.toString("utf8");
+      const data = file.endsWith(".gz") ? zlib.gunzipSync(buf) : buf;
+      validUtf8 = isUtf8(data);
+      raw = validUtf8 ? data.toString("utf8") : data.toString("latin1");
     } catch {
+      warnings.push(`Codex (unreadable rollout skipped: ${path.basename(file)})`);
       continue;
     }
     let headerCwd = null;
@@ -247,6 +254,17 @@ export function scanCodex({ targetRoot, realRoot, home = os.homedir(), sessionFi
     const recordedCalls = new Set();
     const outputsProcessed = new Set();
     const recordedPatchCalls = new Set();
+    const patchEvents = new Map();
+    let unparsable = 0;
+
+    const rememberPatch = (callId, ev) => {
+      events.push(ev);
+      if (callId) {
+        const arr = patchEvents.get(callId) || [];
+        arr.push(ev);
+        patchEvents.set(callId, arr);
+      }
+    };
 
     const recordCommand = (callId, payload, lineNo, ts) => {
       const cmd = commandFromPayload(payload);
@@ -269,17 +287,21 @@ export function scanCodex({ targetRoot, realRoot, home = os.homedir(), sessionFi
         recordedCalls.add(key);
         events.push(ev);
       }
-      const info = { command: cmd, cwd, line: lineNo, timestamp: ts, file, session: sessionId };
+      const info = { command: cmd, cwd, line: lineNo, timestamp: ts, file, session: sessionId, event: ev };
       pending.set(key, info);
       return info;
     };
 
     const processOutput = (callId, output, payload, lineNo, ts) => {
       const key = callId || `line-${lineNo}`;
-      if (outputsProcessed.has(key)) return;
       const info = pending.get(key);
-      if (!info || !output) return;
+      if (!info) return;
+      const exitCode = payload?.exit_code ?? payload?.metadata?.exit_code;
+      const failed = (typeof exitCode === "number" && exitCode !== 0) || payload?.success === false;
+      if (failed && info.event) info.event.failed = true;
+      if (outputsProcessed.has(key)) return;
       outputsProcessed.add(key);
+      if (failed) return;
       const base = {
         source: "codex-log",
         session: sessionId,
@@ -288,16 +310,39 @@ export function scanCodex({ targetRoot, realRoot, home = os.homedir(), sessionFi
         line: info.line ?? lineNo,
         cwd: info.cwd,
       };
-      events.push(...parseSeenFromBash(info.command, output, info.cwd, roots[0], base));
-      const readEv = parseReadLikeBash(info.command, output, info.cwd, roots[0], base);
-      if (readEv) events.push(readEv);
+      if (output) {
+        events.push(...parseSeenFromBash(info.command, output, info.cwd, roots[0], base));
+        const readEv = parseReadLikeBash(info.command, output, info.cwd, roots[0], base);
+        if (readEv) events.push(readEv);
+      }
+      const effects = parseShellEffects(info.command, info.cwd, { home });
+      for (const c of effects.changed) {
+        if (!roots.some((r) => isInside(r, c.path))) continue;
+        events.push({ ...base, path: c.path, kind: "changed", description: c.description, seq: lineNo });
+      }
+      for (const r of effects.renames) {
+        if (!roots.some((root) => isInside(root, r.path))) continue;
+        events.push({ ...base, path: r.path, fromPath: r.fromPath, kind: "rename", description: r.description, seq: lineNo });
+      }
     };
 
     for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (!line || !line.includes("{")) continue;
+      let line = lines[i];
+      if (!line) continue;
+      if (!validUtf8) {
+        const lineBuf = Buffer.from(line, "latin1");
+        if (!isUtf8(lineBuf)) {
+          unparsable++;
+          continue;
+        }
+        line = lineBuf.toString("utf8");
+      }
+      if (!line.includes("{")) continue;
       const obj = parseJsonLine(line);
-      if (!obj) continue;
+      if (!obj) {
+        unparsable++;
+        continue;
+      }
       const lineNo = i + 1;
       const ts = parseTime(obj.timestamp || obj.payload?.timestamp);
       const payload = obj.payload && typeof obj.payload === "object" ? obj.payload : {};
@@ -314,6 +359,7 @@ export function scanCodex({ targetRoot, realRoot, home = os.homedir(), sessionFi
 
       if (obj.type === "response_item") {
         if (payload.type === "function_call" || payload.type === "custom_tool_call" || payload.type === "local_shell_call") {
+          if (payload.type === "local_shell_call" && payload.action?.working_directory) cwd = payload.action.working_directory;
           const name = String(payload.name || "").toLowerCase();
           const callId = payload.call_id || payload.id || null;
           if (name === "apply_patch" || (payload.type === "custom_tool_call" && patchTextFromPayload(payload).includes("*** Begin Patch"))) {
@@ -324,18 +370,19 @@ export function scanCodex({ targetRoot, realRoot, home = os.homedir(), sessionFi
               if (!abs || !roots.some((r) => isInside(r, abs))) continue;
               const baseEvent = { source: "codex-log", session: sessionId, timestamp: ts, file, line: lineNo, cwd, path: abs };
               if (op.kind === "add") {
-                events.push({ ...baseEvent, kind: "full", subkind: "add", content: op.content, label: "Codex apply_patch", description: "Codex apply_patch" });
+                rememberPatch(callId, { ...baseEvent, kind: "full", subkind: "add", content: op.content, label: "Codex apply_patch", description: "Codex apply_patch" });
               } else if (op.kind === "delete") {
-                events.push({ ...baseEvent, kind: "delete", description: "Codex apply_patch Delete File", forceCause: true, command: `apply_patch delete ${op.rawPath}` });
+                rememberPatch(callId, { ...baseEvent, kind: "delete", description: "Codex apply_patch Delete File", forceCause: true, command: `apply_patch delete ${op.rawPath}` });
               } else {
                 const patches = op.hunks.filter((h) => h.old || h.new);
                 if (patches.length) {
-                  events.push({ ...baseEvent, kind: "patch", patches, label: "Codex apply_patch", description: "Codex apply_patch" });
+                  rememberPatch(callId, { ...baseEvent, kind: "patch", patches, label: "Codex apply_patch", description: "Codex apply_patch" });
                 }
                 if (op.moveTo) {
                   const destAbs = resolveMaybeRelative(cwd, op.moveTo, home);
                   if (destAbs && roots.some((r) => isInside(r, destAbs))) {
-                    events.push({ ...baseEvent, path: abs, kind: "delete", description: "Codex apply_patch Move", forceCause: true, command: `apply_patch move ${op.rawPath}` });
+                    rememberPatch(callId, { ...baseEvent, path: abs, kind: "delete", description: "Codex apply_patch Move", forceCause: true, command: `apply_patch move ${op.rawPath}`, movedTo: destAbs });
+                    rememberPatch(callId, { ...baseEvent, path: destAbs, fromPath: abs, kind: "rename", description: "Codex apply_patch Move", seq: lineNo });
                   }
                 }
               }
@@ -347,7 +394,13 @@ export function scanCodex({ targetRoot, realRoot, home = os.homedir(), sessionFi
         }
         if (["function_call_output", "custom_tool_call_output", "local_shell_call_output"].includes(payload.type)) {
           const callId = payload.call_id || payload.id || null;
-          processOutput(callId, outputText(payload), payload, lineNo, ts);
+          const out = outputText(payload);
+          if (callId && patchEvents.has(callId)) {
+            const exitCode = payload.exit_code ?? payload.metadata?.exit_code;
+            const failedOutput = (typeof exitCode === "number" && exitCode !== 0) || looksLikeFailure(out);
+            if (failedOutput) for (const ev of patchEvents.get(callId)) ev.dropped = true;
+          }
+          processOutput(callId, out, payload, lineNo, ts);
           continue;
         }
       }
@@ -356,6 +409,10 @@ export function scanCodex({ targetRoot, realRoot, home = os.homedir(), sessionFi
         const t = payload.type;
         if ((t === "patch_apply_begin" || t === "patch_apply_end") && payload.changes && typeof payload.changes === "object") {
           const patchKey = payload.call_id || `${file}:${lineNo}`;
+          if (t === "patch_apply_end" && (payload.success === false || (payload.status && payload.status !== "completed"))) {
+            for (const ev of patchEvents.get(patchKey) || []) ev.dropped = true;
+            continue;
+          }
           if (!recordedPatchCalls.has(patchKey)) {
             recordedPatchCalls.add(patchKey);
             for (const [rawPath, change] of Object.entries(payload.changes)) {
@@ -365,16 +422,16 @@ export function scanCodex({ targetRoot, realRoot, home = os.homedir(), sessionFi
               const baseEvent = { source: "codex-log", session: sessionId, timestamp: ts, file, line: lineNo, cwd, path: abs };
               if (change.type === "add") {
                 const content = typeof change.content === "string" ? change.content : "";
-                events.push({ ...baseEvent, kind: "full", subkind: "add", content, label: "Codex patch", description: "Codex patch" });
+                rememberPatch(patchKey, { ...baseEvent, kind: "full", subkind: "add", content, label: "Codex patch", description: "Codex patch" });
               } else if (change.type === "delete") {
-                events.push({ ...baseEvent, kind: "delete", description: "Codex patch Delete File", forceCause: true, command: `apply_patch delete ${rawPath}` });
+                rememberPatch(patchKey, { ...baseEvent, kind: "delete", description: "Codex patch Delete File", forceCause: true, command: `apply_patch delete ${rawPath}` });
               } else if (change.type === "update") {
                 const diff = change.unified_diff ?? change.unifiedDiff ?? change.diff ?? "";
                 const hunks = parseUnifiedDiff(diff);
                 if (hunks.length) {
-                  events.push({ ...baseEvent, kind: "patch", patches: hunks, label: "Codex patch", description: "Codex patch" });
+                  rememberPatch(patchKey, { ...baseEvent, kind: "patch", patches: hunks, label: "Codex patch", description: "Codex patch" });
                 } else if (typeof change.old_content === "string" && typeof change.new_content === "string") {
-                  events.push({ ...baseEvent, kind: "patch", patches: [{ old: change.old_content, new: change.new_content }], label: "Codex patch", description: "Codex patch" });
+                  rememberPatch(patchKey, { ...baseEvent, kind: "patch", patches: [{ old: change.old_content, new: change.new_content }], label: "Codex patch", description: "Codex patch" });
                 }
               }
             }
@@ -392,17 +449,20 @@ export function scanCodex({ targetRoot, realRoot, home = os.homedir(), sessionFi
         continue;
       }
     }
+    unparsableTotal += unparsable;
   }
 
+  if (unparsableTotal) warnings.push(`Codex (${unparsableTotal} unparsable line(s) skipped)`);
+  const keptEvents = events.filter((e) => !e.dropped);
   if (!relevantFiles) {
     return {
-      events,
+      events: keptEvents,
       status: { name: "Codex", scanned: false, detail: "no sessions for this project", files: 0 },
       warnings: ["Codex (no sessions for this project)"],
     };
   }
   return {
-    events,
+    events: keptEvents,
     status: { name: "Codex", scanned: true, detail: "ok", files: relevantFiles },
     warnings,
   };

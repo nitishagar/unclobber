@@ -1,16 +1,17 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isUtf8 } from "node:buffer";
 import {
   escapeControl,
   isInside,
   listFiles,
   parseJsonLine,
   parseTime,
-  readTextFile,
   resolveMaybeRelative,
   stripAnsi,
 } from "../util.js";
+import { parseShellEffects } from "../causes.js";
 
 function stripReadNumbering(text) {
   const lines = stripAnsi(text).replace(/\r\n/g, "\n").split("\n");
@@ -28,7 +29,11 @@ function stripReadNumbering(text) {
   }
   if (numbered >= Math.max(1, Math.floor(lines.length * 0.5))) {
     const nums = parsed.filter((p) => p.lineNo != null).map((p) => p.lineNo);
-    const content = parsed.map((p) => p.text).join("\n");
+    const marker = /^(?:\[Truncated\b|\.\.\. \(\d+ lines? not shown|… \d+ lines? not shown|<system-reminder>)/;
+    const hadMarker = parsed.some((p) => p.lineNo == null && marker.test(p.text.trim()));
+    const kept = parsed.filter((p) => p.lineNo != null || !marker.test(p.text.trim()));
+    if (hadMarker) while (kept.length && kept[kept.length - 1].text.trim() === "") kept.pop();
+    const content = kept.map((p) => p.text).join("\n");
     return {
       content,
       firstLine: Math.min(...nums),
@@ -59,6 +64,34 @@ function looksLikeError(text) {
   const t = String(text || "").trim();
   if (!t) return true;
   return /^(?:Error|error):|No such file|ENOENT|EACCES|Permission denied|File does not exist|Tool use failed/i.test(t);
+}
+
+function looksLikeFailure(text) {
+  const t = String(text || "").trim();
+  if (!t) return false;
+  return /^(?:Error|error):|Failed to patch|No such file|ENOENT|EACCES|Permission denied|File does not exist|Tool use failed|String to replace not found|File has not been read|(?:the )?user (?:doesn't|does not) want|was denied|not allowed/i.test(t);
+}
+
+function readContentFile(file) {
+  try {
+    const buf = fs.readFileSync(file);
+    return isUtf8(buf) ? buf.toString("utf8") : buf;
+  } catch {
+    return null;
+  }
+}
+
+function isContainedReal(baseDir, candidate) {
+  const base = path.resolve(baseDir);
+  const cand = path.resolve(candidate);
+  if (cand === base || !isInside(base, cand)) return false;
+  try {
+    const realBase = fs.realpathSync(base);
+    const realCand = fs.realpathSync(cand);
+    return realCand !== realBase && isInside(realBase, realCand);
+  } catch {
+    return false;
+  }
 }
 
 export function parseSeenFromBash(command, output, cwd, targetRoot, baseEvent) {
@@ -149,9 +182,9 @@ export function parseReadLikeBash(command, output, cwd, targetRoot, baseEvent) {
     .replace(/^(?:\s*(?:sudo\s+)?)?(?:cat|head|tail|nl|sed)\b/, "")
     .replace(/^[^;|&]*?(-n\s+)?(['"][^'"]+['"])\s*/, "")
     .replace(/[;|&].*$/, "");
-  const tokens = argsLine.trim().split(/\s+/).filter((t) => t && !t.startsWith("-") && !/^\d+$/.test(t) && !t.startsWith("'") && !t.startsWith('"'));
+  const tokens = argsLine.trim().split(/\s+/).filter((t) => t && !t.startsWith("-") && !/^\d+$/.test(t) && !/^\+\d+$/.test(t) && !t.startsWith("'") && !t.startsWith('"'));
   const targetTok = tokens[tokens.length - 1];
-  if (!targetTok) return null;
+  if (!targetTok || tokens.length !== 1 || /[*?[]/.test(targetTok)) return null;
   const abs = resolveMaybeRelative(cwd, targetTok);
   if (!abs || !isInside(targetRoot, abs)) return null;
   const raw = stripAnsi(String(output)).replace(/\r\n/g, "\n");
@@ -187,14 +220,17 @@ export function scanClaude({ targetRoot, realRoot, home = os.homedir(), sessionF
   const relevant = [];
   for (const file of files) {
     let raw;
+    let validUtf8 = true;
     try {
-      raw = fs.readFileSync(file, "utf8");
+      const buf = fs.readFileSync(file);
+      validUtf8 = isUtf8(buf);
+      raw = validUtf8 ? buf.toString("utf8") : buf.toString("latin1");
     } catch {
       continue;
     }
     const folder = path.basename(path.dirname(file));
     if (slugRoots.some((s) => folder === s || folder.includes(s)) || roots.some((r) => raw.includes(r))) {
-      relevant.push({ file, raw });
+      relevant.push({ file, raw, validUtf8 });
     }
   }
   if (!relevant.length) {
@@ -205,20 +241,33 @@ export function scanClaude({ targetRoot, realRoot, home = os.homedir(), sessionF
     };
   }
 
-  for (const { file, raw } of relevant) {
+  let unparsableTotal = 0;
+  for (const { file, raw, validUtf8 } of relevant) {
     const baseName = path.basename(file, ".jsonl");
     const lines = raw.split("\n");
     let currentCwd = null;
     let sessionId = baseName;
     const pending = new Map();
     const seenSnapshots = new Set();
+    let unparsable = 0;
 
     for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (!line || line.length > 40_000_000) continue;
+      let line = lines[i];
+      if (!line) continue;
+      if (!validUtf8) {
+        const lineBuf = Buffer.from(line, "latin1");
+        if (!isUtf8(lineBuf)) {
+          unparsable++;
+          continue;
+        }
+        line = lineBuf.toString("utf8");
+      }
       if (!line.includes('"') && !line.includes("{")) continue;
       const obj = parseJsonLine(line);
-      if (!obj) continue;
+      if (!obj) {
+        unparsable++;
+        continue;
+      }
       const lineNo = i + 1;
       const objSession = obj.sessionId || obj.message?.sessionId;
       if (typeof objSession === "string" && objSession.trim()) sessionId = objSession.trim();
@@ -248,10 +297,15 @@ export function scanClaude({ targetRoot, realRoot, home = os.homedir(), sessionF
             else if (entry.realParentDir) abs = path.join(entry.realParentDir, path.basename(key));
             else abs = resolveMaybeRelative(cwd, key, home);
             if (!abs || !roots.some((r) => isInside(r, abs))) continue;
-            const backupPath = path.join(configDir, "file-history", sessionId, entry.backupFileName);
+            const historyRoot = path.join(configDir, "file-history");
+            const sessionDir = path.join(historyRoot, sessionId);
+            if (!sessionId || sessionId === "." || sessionId === ".." || sessionId.includes("/") || sessionId.includes("\\")) continue;
+            if (!isContainedReal(historyRoot, sessionDir)) continue;
+            const backupPath = path.resolve(sessionDir, entry.backupFileName);
+            if (!isContainedReal(sessionDir, backupPath)) continue;
             if (seenSnapshots.has(backupPath + "|" + abs)) continue;
             seenSnapshots.add(backupPath + "|" + abs);
-            const content = readTextFile(backupPath);
+            const content = readContentFile(backupPath);
             if (content == null) continue;
             events.push({
               ...baseEvent,
@@ -278,13 +332,18 @@ export function scanClaude({ targetRoot, realRoot, home = os.homedir(), sessionF
           const name = block.name;
           const id = block.id;
           const input = block.input && typeof block.input === "object" ? block.input : {};
-          if (["Write", "Edit", "MultiEdit", "Read", "Bash"].includes(name)) {
+          if (["Write", "Edit", "MultiEdit", "Read", "Bash", "NotebookEdit"].includes(name)) {
             if (id) pending.set(id, { name, input, timestamp: ts, cwd, file, line: lineNo, session: sessionId });
           }
+          const remember = (ev) => {
+            events.push(ev);
+            if (id && pending.has(id)) pending.get(id).event = ev;
+            return ev;
+          };
           if (name === "Write" && typeof input.file_path === "string") {
             const abs = resolveMaybeRelative(cwd, input.file_path, home);
             if (abs && roots.some((r) => isInside(r, abs)) && typeof input.content === "string") {
-              events.push({
+              remember({
                 ...baseEvent,
                 path: abs,
                 kind: "full",
@@ -298,7 +357,7 @@ export function scanClaude({ targetRoot, realRoot, home = os.homedir(), sessionF
           } else if (name === "Edit" && typeof input.file_path === "string" && typeof input.old_string === "string" && typeof input.new_string === "string") {
             const abs = resolveMaybeRelative(cwd, input.file_path, home);
             if (abs && roots.some((r) => isInside(r, abs))) {
-              events.push({
+              remember({
                 ...baseEvent,
                 path: abs,
                 kind: "patch",
@@ -314,7 +373,7 @@ export function scanClaude({ targetRoot, realRoot, home = os.homedir(), sessionF
                 .filter((e) => e && typeof e.old_string === "string" && typeof e.new_string === "string")
                 .map((e) => ({ old: e.old_string, new: e.new_string, replaceAll: !!e.replace_all }));
               if (patches.length) {
-                events.push({
+                remember({
                   ...baseEvent,
                   path: abs,
                   kind: "patch",
@@ -325,13 +384,25 @@ export function scanClaude({ targetRoot, realRoot, home = os.homedir(), sessionF
               }
             }
           } else if (name === "Bash" && typeof input.command === "string") {
-            events.push({
+            remember({
               ...baseEvent,
               path: null,
               kind: "bash",
               command: input.command,
               description: "Bash",
             });
+          } else if (name === "NotebookEdit" && typeof input.notebook_path === "string") {
+            const abs = resolveMaybeRelative(cwd, input.notebook_path, home);
+            if (abs && roots.some((r) => isInside(r, abs))) {
+              remember({
+                ...baseEvent,
+                path: abs,
+                kind: "changed",
+                description: "Claude NotebookEdit",
+                label: "Claude NotebookEdit",
+                seq: lineNo,
+              });
+            }
           }
         }
       } else if (obj.message?.role === "user" || obj.type === "user") {
@@ -341,8 +412,9 @@ export function scanClaude({ targetRoot, realRoot, home = os.homedir(), sessionF
           if (!p) continue;
           pending.delete(block.tool_use_id);
           const text = resultText(block.content);
+          const isError = block.is_error === true;
           if (p.name === "Read") {
-            if (looksLikeError(text)) continue;
+            if (isError || (block.is_error === undefined && looksLikeError(text))) continue;
             const abs = resolveMaybeRelative(p.cwd, p.input?.file_path, home);
             if (!abs || !roots.some((r) => isInside(r, abs))) continue;
             const stripped = stripReadNumbering(text);
@@ -358,6 +430,9 @@ export function scanClaude({ targetRoot, realRoot, home = os.homedir(), sessionF
               label: "Claude Read",
             });
           } else if (p.name === "Bash") {
+            const failed = isError || (block.is_error === undefined && looksLikeFailure(text));
+            if (failed && p.event) p.event.failed = true;
+            if (failed) continue;
             const pAbsRoot = roots[0];
             const seenEvents = parseSeenFromBash(p.input?.command, text, p.cwd, pAbsRoot, {
               ...baseEvent,
@@ -375,19 +450,57 @@ export function scanClaude({ targetRoot, realRoot, home = os.homedir(), sessionF
               session: p.session,
             });
             if (readEvent) events.push(readEvent);
+            const effects = parseShellEffects(p.input?.command, p.cwd, { home });
+            for (const c of effects.changed) {
+              if (!roots.some((r) => isInside(r, c.path))) continue;
+              events.push({
+                ...baseEvent,
+                timestamp: p.timestamp,
+                file: p.file,
+                line: p.line,
+                session: p.session,
+                cwd: p.cwd,
+                path: c.path,
+                kind: "changed",
+                description: c.description,
+                seq: p.line,
+              });
+            }
+            for (const r of effects.renames) {
+              if (!roots.some((root) => isInside(root, r.path))) continue;
+              events.push({
+                ...baseEvent,
+                timestamp: p.timestamp,
+                file: p.file,
+                line: p.line,
+                session: p.session,
+                cwd: p.cwd,
+                path: r.path,
+                fromPath: r.fromPath,
+                kind: "rename",
+                description: r.description,
+                seq: p.line,
+              });
+            }
+          } else if (p.event) {
+            const failed = isError || (block.is_error === undefined && looksLikeFailure(text));
+            if (failed) p.event.dropped = true;
           }
         }
       }
     }
+    unparsableTotal += unparsable;
   }
-  if (!events.length) {
+  const keptEvents = events.filter((e) => !e.dropped);
+  if (unparsableTotal) warnings.push(`Claude Code (${unparsableTotal} unparsable line(s) skipped)`);
+  if (!keptEvents.length) {
     warnings.push("Claude Code (logs matched but no usable events)");
   }
   return {
-    events,
-    status: { name: "Claude Code", scanned: true, detail: events.length ? "ok" : "no usable events", files: relevant.length },
+    events: keptEvents,
+    status: { name: "Claude Code", scanned: true, detail: keptEvents.length ? "ok" : "no usable events", files: relevant.length },
     warnings,
   };
 }
 
-export { stripReadNumbering };
+export { stripReadNumbering, looksLikeFailure };
