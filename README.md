@@ -28,9 +28,25 @@ Not scanned: Codex (no sessions found)
 Nothing was changed. Next: npx unclobber restore
 ```
 
-## Usage
+## Install
 
 Requires Node 20+.
+
+```sh
+npx unclobber
+```
+
+In Claude Code, add the marketplace and install the plugin:
+
+```
+/plugin marketplace add nitishagar/unclobber
+/plugin install unclobber@unclobber
+```
+
+If the npm package is unavailable, run it straight from GitHub:
+`npx github:nitishagar/unclobber`.
+
+## Usage
 
 ```sh
 npx unclobber [dir]                 # scan and report (default: cwd)
@@ -66,6 +82,9 @@ diff -r "/path/to/project" "/path/to/project.unclobber-20261223-140211"
 | Git | HEAD, index, reflog, stash, unreachable trees/objects, sibling worktrees | committed/staged/reflog versions, worktree copies, unnamed loose objects outside totals |
 | VS Code / Cursor local history | `~/.config/{Code,Cursor,VSCodium,...}/User/History` and VS Code/Cursor server history (Linux paths in v0.1) | saved versions with timestamps |
 | Shell history | `$HISTFILE`, `~/.bash_history`, `~/.zsh_history` | possible cause only (never content) |
+
+Git copies are restored exactly as stored in the object database; Git's
+`core.autocrlf`/`.gitattributes` end-of-line conversion is not applied.
 
 Missing or unreadable sources are reported as `Not scanned`, never fatal. Logs are
 data: nothing in a log is executed. Terminal control characters are escaped in
@@ -108,12 +127,13 @@ written to the side folder; the working file is left alone.
 
 `skills/unclobber/SKILL.md` ships in this repo so the agent that caused the loss can
 run the same scan itself (`unclobber --json`), explain the report, and ask before
-restoring into a side folder. It tells the agent to stop writing, never copy files
-back, and never run `git gc`, `git clean`, `git reset` or `git stash`.
+restoring into a side folder. The Claude Code plugin installs the same skill. It
+tells the agent to stop writing, never copy files back, and never run `git gc`,
+`git clean`, `git reset` or `git stash`.
 
 ## Landing page
 
-The static landing page lives in [`site/`](site/) and is deployed to
+The static landing page lives in [`site/`](https://github.com/nitishagar/unclobber/tree/main/site) and is deployed to
 [unclobber.applair.in](https://unclobber.applair.in) as a Cloudflare Workers
 static-assets project (`wrangler.jsonc`). It has no external assets, fonts,
 analytics or network requests.
@@ -134,8 +154,8 @@ npm pack --dry-run
 ```
 
 The initial specification direction came from a Claude Code session on 23 Dec 2026
-and is saved verbatim at [`docs/SPEC.md`](docs/SPEC.md). The research brief and
-go/no-go framing are summarised in [`docs/GATE-TEST.md`](docs/GATE-TEST.md).
+and is saved verbatim at [`docs/SPEC.md`](https://github.com/nitishagar/unclobber/blob/main/docs/SPEC.md). The research brief and
+go/no-go framing are summarised in [`docs/GATE-TEST.md`](https://github.com/nitishagar/unclobber/blob/main/docs/GATE-TEST.md).
 
 ## Not in v1
 
@@ -145,4 +165,4 @@ recovery; no macOS/Windows-specific adapters, other agents, TUI, web-app UI or a
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/nitishagar/unclobber/blob/main/LICENSE).

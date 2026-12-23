@@ -49,6 +49,7 @@
               <button class="copy-btn" type="button" data-copy="npx unclobber" aria-label="Copy scan command">Copy</button>
             </div>
             <p class="micro">Stop your agent first. Scanning is read-only. Requires Node 20+; <code>npx</code> downloads the package, while the scan itself makes no network calls.</p>
+            <p class="micro">Claude Code: <code>/plugin marketplace add nitishagar/unclobber</code> then <code>/plugin install unclobber@unclobber</code>. No npm package? <code>npx github:nitishagar/unclobber</code>.</p>
           </div>
 
           <div class="hero-actions">
@@ -58,7 +59,7 @@
           <p class="hero-note">Linux-first v0.1: editor-history adapters read Linux paths; the CLI runs where Node 20+ and those paths exist.</p>
         </div>
 
-        <div class="terminal-wrap" aria-label="Example unclobber report">
+        <div class="terminal-wrap">
           <div class="terminal">
             <div class="term-bar">
               <span class="dot dot-r" aria-hidden="true"></span>
@@ -66,7 +67,7 @@
               <span class="dot dot-g" aria-hidden="true"></span>
               <span class="term-title">~/project — unclobber</span>
             </div>
-            <pre class="term-body" tabindex="0" aria-label="Example unclobber terminal report"><code><span class="t-dim">$</span> npx unclobber
+            <pre class="term-body" tabindex="0" role="group" aria-label="Example unclobber terminal report"><code><span class="t-dim">$</span> npx unclobber
 <span class="t-bright">3 files lost. 1 recoverable, 1 partial, 1 gone.</span>
 <span class="t-dim">Your project was not changed. Stop the agent before it writes again.</span>
 <span class="t-dim">Likely cause:</span> <span class="t-amber">rm -rf src</span>   <span class="t-dim">Claude Code, session 6125cd58</span>

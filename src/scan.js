@@ -9,6 +9,7 @@ import { scanShellHistory } from "./sources/shell.js";
 import { parseCauses, causeMatchesTarget } from "./causes.js";
 import { eventBefore, reconstructPath, sortEvents } from "./reconstruct.js";
 import { displayCommand, escapeControl, isInside, relPath, sha256, formatLocalTime, timeAgo } from "./util.js";
+import { VERSION } from "./version.js";
 
 export const SOURCE_LABELS = {
   "claude-log": "Claude Code",
@@ -389,7 +390,7 @@ function eventsTimelineFor(f) {
 export function resultToJson(result) {
   return {
     tool: "unclobber",
-    version: "0.1.0",
+    version: VERSION,
     root: result.root,
     generatedAt: result.generatedAt,
     since: result.since,

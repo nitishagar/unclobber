@@ -31,8 +31,8 @@ Then:
    into the project:
 
    ```sh
-   npx unclobber restore --out "../<project>.unclobber-recovered"
-   # add --include-partial only if the user accepts .partial files
+   npx unclobber restore
+   # use the timestamped side folder it prints; add --include-partial only if the user accepts .partial files
    ```
 
    The command verifies SHA-256 hashes and writes `RECOVERY.md`. Report the output
