@@ -92,7 +92,7 @@ test("report redacts secrets and escapes control characters; content never appea
       toolUse("b1", "Bash", { command: `rm -rf src; echo token=${secret} \x1b[31mred\x1b[0m` }, 30, ws.project),
       toolResult("b1", "", 31, ws.project),
     ]);
-    const human = runCli(ws, [ws.project]);
+    const human = runCli(ws, [ws.project], { cwd: ws.base });
     assert.equal(human.status, 0);
     assert.ok(!human.stdout.includes("SECRET_CONTENT_DO_NOT_PRINT"));
     assert.ok(!human.stdout.includes(secret));
@@ -200,4 +200,32 @@ test("tool is offline and uses only non-mutating git commands", () => {
   assert.ok(!/git\s*\(\s*repoRoot\s*,\s*\["gc"/.test(gitText));
   assert.ok(!/\[\s*["'](?:push|gc|clean|reset|checkout)["']/.test(gitText));
   assert.match(gitText, /GIT_OPTIONAL_LOCKS:\s*"0"/);
+});
+
+test("UX regressions: heredoc bodies are stripped and next command keeps dir and flags", () => {
+  const ws = makeWorkspace();
+  try {
+    const abs = path.join(ws.project, "src/app.js");
+    claudeWriteLog(
+      ws,
+      [
+        toolUse("w1", "Write", { file_path: abs, content: "body\n" }, 0, ws.project),
+        toolUse("b1", "Bash", { command: "rm -rf src <<'EOF'\nSECRET_HEREDOC_BODY\nEOF" }, 30, ws.project),
+        toolResult("b1", "", 31, ws.project),
+      ],
+      { sessionId: "sess-ux" },
+    );
+    const human = runCli(ws, [ws.project], { cwd: ws.base });
+    assert.equal(human.status, 0);
+    assert.ok(!human.stdout.includes("SECRET_HEREDOC_BODY"));
+    assert.match(human.stdout, /deleted/);
+    assert.match(human.stdout, new RegExp(`Next: cd ${ws.project.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} && npx unclobber restore`));
+
+    const json = runCli(ws, ["--json", ws.project]);
+    assert.ok(!json.stdout.includes("SECRET_HEREDOC_BODY"));
+    const withFlags = runCli(ws, ["--session", "sess-ux", "--since", "100000h", ws.project], { cwd: ws.base });
+    assert.match(withFlags.stdout, /Next: .*npx unclobber restore --session sess-ux --since /);
+  } finally {
+    cleanup(ws);
+  }
 });

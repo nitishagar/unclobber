@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>unclobber — recover files your coding agent deleted or overwrote</title>
+  <meta name="description" content="Run one command in the damaged folder. unclobber searches Claude Code, Codex, git and editor history for surviving copies, then restores what it finds into a separate folder.">
+  <meta name="theme-color" content="#0a0b0f">
+  <link rel="canonical" href="https://unclobber.applair.in/">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <meta property="og:title" content="unclobber — recover files your coding agent deleted">
+  <meta property="og:description" content="Your agent deleted your files. They may still be recoverable. Read-only scan, side-folder restore, no account.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://unclobber.applair.in/">
+  <meta name="twitter:card" content="summary">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="/" aria-label="unclobber home">
+        <span class="brand-mark" aria-hidden="true">[<span>+</span>]</span>
+        <span>unclobber</span>
+      </a>
+      <nav class="nav" aria-label="Primary">
+        <a href="#how">How it works</a>
+        <a href="#sources">What it reads</a>
+        <a href="#safety">Safety</a>
+        <a class="nav-ext" href="https://github.com/nitishagar/unclobber">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <div class="wrap hero-grid">
+        <div class="hero-copy">
+          <p class="eyebrow"><span class="pulse" aria-hidden="true"></span> After-the-accident file recovery for coding agents</p>
+          <h1>Your agent deleted your files.<br><span class="grad">They may still be recoverable.</span></h1>
+          <p class="lead">Run one command in the damaged folder. <strong>unclobber</strong> searches Claude Code, Codex, git and editor history for surviving copies, then restores what it finds into a separate folder. Nothing to install beforehand.</p>
+
+          <div class="command-card">
+            <div class="command-line">
+              <span class="prompt" aria-hidden="true">$</span>
+              <code id="run-command">npx unclobber</code>
+              <button class="copy-btn" type="button" data-copy="npx unclobber" aria-label="Copy scan command">Copy</button>
+            </div>
+            <p class="micro">Stop your agent first. Scanning is read-only. Requires Node 20+; <code>npx</code> downloads the package, while the scan itself makes no network calls.</p>
+          </div>
+
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#how">See how it works</a>
+            <a class="btn btn-ghost" href="https://github.com/nitishagar/unclobber">View source</a>
+          </div>
+          <p class="hero-note">Linux-first v0.1: editor-history adapters read Linux paths; the CLI runs where Node 20+ and those paths exist.</p>
+        </div>
+
+        <div class="terminal-wrap" aria-label="Example unclobber report">
+          <div class="terminal">
+            <div class="term-bar">
+              <span class="dot dot-r" aria-hidden="true"></span>
+              <span class="dot dot-y" aria-hidden="true"></span>
+              <span class="dot dot-g" aria-hidden="true"></span>
+              <span class="term-title">~/project — unclobber</span>
+            </div>
+            <pre class="term-body" tabindex="0" aria-label="Example unclobber terminal report"><code><span class="t-dim">$</span> npx unclobber
+<span class="t-bright">3 files lost. 1 recoverable, 1 partial, 1 gone.</span>
+<span class="t-dim">Your project was not changed. Stop the agent before it writes again.</span>
+<span class="t-dim">Likely cause:</span> <span class="t-amber">rm -rf src</span>   <span class="t-dim">Claude Code, session 6125cd58</span>
+<span class="t-full">FULL</span>     src/auth.ts    <span class="t-dim">deleted      Claude Write + 2 edits   saved 3 min before loss</span>
+<span class="t-partial">PARTIAL</span>  src/db.ts      <span class="t-dim">deleted      Read lines 1-200 only    saved 41 min before loss</span>
+<span class="t-gone">GONE</span>     src/new.ts     <span class="t-dim">deleted      seen in ls output only</span>
+<span class="t-dim">Not scanned: Codex (no sessions found)</span>
+<span class="t-dim">Nothing was changed. Next: npx unclobber restore</span></code></pre>
+          </div>
+          <p class="term-caption">One line per lost file, plus its cause when it differs from the top cause. File contents are never printed.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="trust-strip">
+      <div class="wrap trust-grid">
+        <div class="trust-item">
+          <span class="trust-icon" aria-hidden="true">◈</span>
+          <div><strong>Project untouched</strong><span>Scans only read. Restores go to a new folder.</span></div>
+        </div>
+        <div class="trust-item">
+          <span class="trust-icon" aria-hidden="true">⌂</span>
+          <div><strong>Code stays on your machine</strong><span>No account, no telemetry, no uploads.</span></div>
+        </div>
+        <div class="trust-item">
+          <span class="trust-icon" aria-hidden="true">◐</span>
+          <div><strong>Honest labels</strong><span>Full, Partial or Gone. Contents are never guessed.</span></div>
+        </div>
+        <div class="trust-item">
+          <span class="trust-icon" aria-hidden="true">✓</span>
+          <div><strong>SHA-256-verified copies</strong><span>Restores match the recovered copy; hashes aren't proof it's your latest edit.</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="how">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="kicker">One command, three steps</p>
+          <h2>Stop. Scan. Restore to the side.</h2>
+          <p class="section-lead">Built for the minute after an agent wipes uncommitted work — before you reinstall anything or run another destructive command.</p>
+        </div>
+
+        <ol class="steps">
+          <li class="step">
+            <span class="step-num">01</span>
+            <h3>Stop the agent</h3>
+            <p>Interrupt the session and don't run <code>git gc</code>, <code>git clean</code>, <code>git reset</code> or a new agent turn over the project. Don't recreate files from memory.</p>
+          </li>
+          <li class="step">
+            <span class="step-num">02</span>
+            <h3>Scan the folder</h3>
+            <p>Run <code>npx unclobber</code> in the damaged project. It searches agent logs, snapshots, git objects and editor history, then lists what survived with the likely cause.</p>
+          </li>
+          <li class="step">
+            <span class="step-num">03</span>
+            <h3>Restore outside the project</h3>
+            <p>Run <code>npx unclobber restore</code>. Copies land in <code>../&lt;project&gt;.unclobber-&lt;timestamp&gt;/</code> with a manifest; diff first, then copy only what you choose.</p>
+          </li>
+        </ol>
+
+        <div class="code-pair">
+          <div class="code-card">
+            <span class="code-label">Inspect one file</span>
+            <div class="command-line compact">
+              <span class="prompt" aria-hidden="true">$</span>
+              <code>npx unclobber show src/auth.ts</code>
+              <button class="copy-btn" type="button" data-copy="npx unclobber show src/auth.ts" aria-label="Copy show command">Copy</button>
+            </div>
+            <p>Shows every surviving source, timestamp and evidence pointer. No file contents.</p>
+          </div>
+          <div class="code-card">
+            <span class="code-label">Restore to a new folder</span>
+            <div class="command-line compact">
+              <span class="prompt" aria-hidden="true">$</span>
+              <code>npx unclobber restore --out ../recovered</code>
+              <button class="copy-btn" type="button" data-copy="npx unclobber restore --out ../recovered" aria-label="Copy restore command">Copy</button>
+            </div>
+            <p>Add <code>--include-partial</code> only if you want fragment files written as <code>.partial</code>. Gone files are never invented.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="labels">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="kicker">What survived</p>
+          <h2>Three honest labels.</h2>
+        </div>
+        <div class="label-grid">
+          <article class="label-card full">
+            <span class="badge badge-full">FULL</span>
+            <h3>Complete content</h3>
+            <p>A whole copy from a Write, file-history snapshot, editor history or git object, with no failed later edit. Restore includes it by default. Last known complete copy — it can miss later unlogged changes.</p>
+          </article>
+          <article class="label-card partial">
+            <span class="badge badge-partial">PARTIAL</span>
+            <h3>A fragment or patched base</h3>
+            <p>Read output, a shell <code>cat</code>/<code>sed</code> snippet, or a later patch that no longer matched. Written as <code>.partial</code> and only with <code>--include-partial</code>.</p>
+          </article>
+          <article class="label-card gone">
+            <span class="badge badge-gone">GONE</span>
+            <h3>Path known, content gone</h3>
+            <p>The file shows up in <code>ls</code> or a listing, but no copy survives in the available sources. Nothing is guessed or invented.</p>
+          </article>
+        </div>
+        <p class="fine-print">Intentional changes can look like accidents too. unclobber shows the evidence and writes old copies only to the side folder; your working file is left alone.</p>
+      </div>
+    </section>
+
+    <section class="section" id="sources">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="kicker">Where it looks</p>
+          <h2>Recovery from what is already on your disk.</h2>
+          <p class="section-lead">No prior install, hooks or continuous snapshots. Missing or unreadable sources are listed as <em>Not scanned</em>, never fatal. Editor-history adapters cover Linux paths in v0.1.</p>
+        </div>
+        <div class="source-grid">
+          <article class="source-card">
+            <span class="source-tag">Claude Code</span>
+            <h3>Session logs</h3>
+            <p><code>Write</code>, <code>Edit</code>, <code>MultiEdit</code>, <code>Read</code> fragments, Bash commands and outputs. Logs are data, never executed.</p>
+          </article>
+          <article class="source-card">
+            <span class="source-tag">Claude Code</span>
+            <h3>File-history snapshots</h3>
+            <p>Complete pre-edit snapshots mapped by <code>file-history-snapshot</code> records — often the cleanest rescue copy.</p>
+          </article>
+          <article class="source-card">
+            <span class="source-tag">Codex</span>
+            <h3>Rollout sessions</h3>
+            <p><code>apply_patch</code> Add / Update / Delete File, shell commands and outputs, including gzipped rollout logs.</p>
+          </article>
+          <article class="source-card">
+            <span class="source-tag">Git</span>
+            <h3>More than HEAD</h3>
+            <p>HEAD, index, reflog, stash (including untracked files), unreachable objects and sibling worktree copies.</p>
+          </article>
+          <article class="source-card">
+            <span class="source-tag">Editors · Linux paths</span>
+            <h3>VS Code &amp; Cursor history</h3>
+            <p>Local history versions with timestamps from VS Code, Cursor and VSCodium paths (Linux paths in v0.1).</p>
+          </article>
+          <article class="source-card">
+            <span class="source-tag">Shell</span>
+            <h3>History as a clue</h3>
+            <p>Bash and zsh history can supply a likely cause command when agent logs are missing — never file content.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="safety">
+      <div class="wrap safety-grid">
+        <div>
+          <p class="kicker">Safe by construction</p>
+          <h2>Recovery should not risk a second accident.</h2>
+          <p class="section-lead">unclobber is intentionally narrow: it reads evidence, writes only into a fresh side folder, and never copies back for you.</p>
+          <div class="safety-note">
+            <strong>Why a side folder?</strong>
+            <p>You already lost work once. Comparing a side folder with <code>diff -r</code> before copying back keeps the decision in your hands and preserves the damaged state as evidence.</p>
+          </div>
+        </div>
+        <ul class="checklist">
+          <li><span aria-hidden="true">✓</span><div><strong>Read-only scans.</strong> No writes to your project, <code>.git</code>, agent logs or editor history. Only non-mutating git commands are used, with <code>GIT_OPTIONAL_LOCKS=0</code>.</div></li>
+          <li><span aria-hidden="true">✓</span><div><strong>Exclusive-create restore.</strong> Writes only inside a newly created <code>0700</code> folder with <code>0600</code> files. Rejects existing folders, symlinks, absolute paths and <code>..</code> escapes.</div></li>
+          <li><span aria-hidden="true">✓</span><div><strong>No overwrites.</strong> Restore creates files exclusively, re-reads each one and verifies its SHA-256. Existing files are never replaced.</div></li>
+          <li><span aria-hidden="true">✓</span><div><strong>Local-only tool.</strong> No telemetry or accounts. unclobber itself makes no network calls; <code>npx</code> may contact the npm registry to download the package.</div></li>
+          <li><span aria-hidden="true">✓</span><div><strong>Evidence, not guesses.</strong> Reports show paths, likely-redacted commands, source, time and hashes, and escape control characters. Recovered file contents never appear in reports, JSON or <code>RECOVERY.md</code>.</div></li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="section cta-section">
+      <div class="wrap cta-box">
+        <div>
+          <p class="kicker">After the accident</p>
+          <h2>One read-only command before you touch anything else.</h2>
+          <p>Works with Claude Code and Codex logs, Claude file-history snapshots, git, VS Code/Cursor history and shell history. Zero runtime dependencies.</p>
+        </div>
+        <div class="cta-command">
+          <div class="command-line">
+            <span class="prompt" aria-hidden="true">$</span>
+            <code>npx unclobber</code>
+            <button class="copy-btn" type="button" data-copy="npx unclobber" aria-label="Copy scan command">Copy</button>
+          </div>
+          <div class="command-line cta-diff">
+            <span class="prompt" aria-hidden="true">$</span>
+            <code>diff -r /path/to/project /path/to/project.unclobber-&lt;timestamp&gt;</code>
+            <button class="copy-btn" type="button" data-copy="diff -r /path/to/project /path/to/project.unclobber-<timestamp>" aria-label="Copy diff command">Copy</button>
+          </div>
+          <p class="micro">Restores land in a new side folder. Compare before copying anything back.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div class="footer-brand">
+        <span class="brand-mark" aria-hidden="true">[<span>+</span>]</span>
+        <span><strong>unclobber</strong> — a small tool by <a href="https://applair.in">AppLair</a>.</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/nitishagar/unclobber">GitHub</a>
+        <a href="https://github.com/nitishagar/unclobber#readme">Docs</a>
+        <a href="https://github.com/nitishagar/unclobber/blob/main/LICENSE">MIT license</a>
+        <a href="https://applair.in">AppLair</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

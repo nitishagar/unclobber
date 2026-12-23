@@ -1,0 +1,16 @@
+{
+  "name": "unclobber",
+  "compatibility_date": "2026-12-23",
+  "assets": {
+    "directory": "./site",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "none"
+  },
+  "routes": [
+    {
+      "pattern": "unclobber.applair.in",
+      "custom_domain": true
+    }
+  ],
+  "observability": { "enabled": true }
+}

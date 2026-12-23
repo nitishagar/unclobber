@@ -52,10 +52,32 @@ export function redactSecrets(input) {
   return s;
 }
 
+export function stripHeredocs(command) {
+  const lines = String(command || "").split("\n");
+  const kept = [];
+  let delimiter = null;
+  for (const line of lines) {
+    if (delimiter !== null) {
+      if (line.trim() === delimiter) delimiter = null;
+      continue;
+    }
+    kept.push(line);
+    const m = /(?<!<)<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?/.exec(line);
+    if (m) delimiter = m[1];
+  }
+  return kept.join("\n");
+}
+
 export function displayCommand(cmd, max = 100) {
-  let s = escapeControl(redactSecrets(cmd || ""));
+  let s = escapeControl(redactSecrets(stripHeredocs(cmd || "")));
   if (s.length > max) s = s.slice(0, max - 1) + "…";
   return s;
+}
+
+export function shellQuote(s) {
+  const str = String(s ?? "");
+  if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(str)) return str;
+  return "'" + str.replace(/'/g, "'\\''") + "'";
 }
 
 export function parseSince(value, now = Date.now()) {

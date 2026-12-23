@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { escapeControl, formatLocalTime, isInside, sha256 } from "./util.js";
+import { escapeControl, formatLocalTime, isInside, sha256, shellQuote } from "./util.js";
 
 function makeTimestamp(now) {
   const d = new Date(now);
@@ -67,7 +67,7 @@ export function restoreFromResult(result, {
       const abs = path.isAbsolute(p) ? path.resolve(p) : path.resolve(cwd, p);
       let f = result.files.find((x) => path.resolve(x.absPath) === abs);
       if (!f) f = result.files.find((x) => x.path === p || x.path === p.replace(/^\.\//, ""));
-      if (!f) throw new Error(`not a lost file in this scan: ${p}`);
+      if (!f) throw new Error(`not a lost file in this scan: ${p} (run npx unclobber to list lost files)`);
       if (f.status === "Gone") {
         skipped.push({ path: f.path, reason: "gone (no content survives)" });
         continue;
@@ -83,6 +83,7 @@ export function restoreFromResult(result, {
       if (f.status === "Full") selected.push(f);
       else if (f.status === "Partial" && includePartial) selected.push(f);
       else if (f.status === "Partial") skipped.push({ path: f.path, reason: "partial (use --include-partial)" });
+      else if (f.status === "Gone") skipped.push({ path: f.path, reason: "gone (no content survives)" });
     }
   }
 
@@ -96,11 +97,13 @@ export function restoreFromResult(result, {
   if (path.resolve(outDir) === path.resolve(targetRoot) || isInside(targetRoot, outDir) || isInside(path.join(targetRoot, ".git"), outDir)) {
     throw new Error(`refusing output directory inside the project: ${outDir}`);
   }
-  if (fs.existsSync(outDir)) throw new Error(`refusing to overwrite existing output directory: ${outDir}`);
+  if (fs.existsSync(outDir)) {
+    throw new Error(`refusing to overwrite existing output directory: ${outDir} (choose a new --out path or omit --out)`);
+  }
 
   const restored = [];
   if (uniqueSelected.length === 0) {
-    return { outDir: null, restored, skipped, exitCode: skipped.length ? 1 : 0 };
+    return { outDir: null, root: targetRoot, restored, skipped, exitCode: skipped.length ? 1 : 0 };
   }
 
   fs.mkdirSync(outDir, { mode: 0o700 });
@@ -166,6 +169,7 @@ export function restoreFromResult(result, {
 
   return {
     outDir,
+    root: targetRoot,
     restored,
     skipped,
     exitCode: skipped.length ? 1 : 0,
@@ -175,15 +179,23 @@ export function restoreFromResult(result, {
 export function formatRestore(result) {
   const lines = [];
   if (!result.outDir) {
-    lines.push("Nothing to restore.");
+    lines.push("Nothing to restore. No files were changed.");
     for (const s of result.skipped) lines.push(`SKIPPED ${s.path}: ${s.reason}`);
     return lines.join("\n") + "\n";
   }
-  lines.push(`Restored ${result.restored.length} file${result.restored.length === 1 ? "" : "s"} to ${escapeControl(result.outDir)}`);
+  const total = result.restored.length + result.skipped.length;
+  if (result.skipped.length) {
+    lines.push(`Restored ${result.restored.length} of ${total} lost files to ${escapeControl(result.outDir)} — original project untouched.`);
+  } else {
+    lines.push(`Restored ${result.restored.length} file${result.restored.length === 1 ? "" : "s"} to ${escapeControl(result.outDir)} — original project untouched.`);
+  }
   for (const r of result.restored) {
     lines.push(`  ${r.status.padEnd(7)} ${escapeControl(r.outPath)}   sha256 ${r.sha256.slice(0, 12)}  ${escapeControl(r.source)}`);
   }
-  for (const s of result.skipped) lines.push(`  SKIPPED ${escapeControl(s.path)}: ${s.reason}`);
+  for (const s of result.skipped) lines.push(`  NOT RESTORED ${escapeControl(s.path)}: ${s.reason}`);
+  if (result.root && result.root !== result.outDir) {
+    lines.push(`Compare before copying anything back: diff -r ${shellQuote(result.root)} ${shellQuote(result.outDir)}`);
+  }
   lines.push(`Recovery notes: ${path.join(result.outDir, "RECOVERY.md")}`);
   return lines.join("\n") + "\n";
 }

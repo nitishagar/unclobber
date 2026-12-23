@@ -89,7 +89,7 @@ export async function main(argv = process.argv.slice(2)) {
     const root = positional[0] ? path.resolve(positional[0]) : process.cwd();
     const result = scanProject({ root, since, session });
     if (flags.json) process.stdout.write(JSON.stringify(resultToJson(result), null, 2) + "\n");
-    else process.stdout.write(formatReport(result));
+    else process.stdout.write(formatReport(result, { cwd: process.cwd(), scanned: positional[0] || null }));
     return exitCodeForScan(result);
   }
 
@@ -104,7 +104,9 @@ export async function main(argv = process.argv.slice(2)) {
       file = result.files.find((f) => f.path === rel);
     }
     if (!file) {
-      process.stdout.write(`No lost versions found for ${positional[0]}.\n`);
+      process.stdout.write(
+        `No lost versions found for ${positional[0]}. Run npx unclobber to list lost files, or check the path.\n`,
+      );
       return 1;
     }
     if (flags.json) {

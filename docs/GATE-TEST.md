@@ -32,6 +32,15 @@ codex-rewind — each has a narrower scope or needs installing before the accide
   as a Claude `Write` with the matching `rm` command as the cause. The live log
   is not committed.
 
+- Local end-to-end check with a live Claude session: two lost/overwritten files were
+  reported (both Full), `show` printed evidence without contents, and `restore`
+  wrote a `0700` side folder with `0600` files, exact content hashes and `RECOVERY.md`.
+- Claude UX review of the CLI and landing page led to fixes: restore now accounts
+  for Gone files and exits 1 when anything is skipped, the report shows deleted vs
+  overwritten with per-file causes and exact next commands, heredoc bodies are
+  stripped from displayed commands, and the landing page passed Playwright +
+  axe WCAG A/AA checks at desktop and mobile widths.
+
 The full external comparison against `lostpatch` / `claude-file-recovery` and the
 "ask the agent" baseline was not run offline; it remains the owner's go/no-go gate
 before heavy promotion.

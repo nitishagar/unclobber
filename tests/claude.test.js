@@ -152,7 +152,9 @@ test("Claude Code: partial Read and Gone from ls output, partial restore flag an
 
     const out = path.join(ws.base, "partial-out");
     const partialRestore = runCli(ws, ["restore", "--include-partial", "--out", out]);
-    assert.equal(partialRestore.status, 0);
+    assert.equal(partialRestore.status, 1);
+    assert.match(partialRestore.stdout, /Restored 1 of 2 lost files/);
+    assert.match(partialRestore.stdout, /NOT RESTORED src\/lost\.ts: gone/);
     assert.equal(fs.readFileSync(path.join(out, "src/readme.md.partial"), "utf8"), "hello\nworld");
     assert.equal(fs.existsSync(path.join(out, "src/lost.ts")), false);
     const notes = fs.readFileSync(path.join(out, "RECOVERY.md"), "utf8");

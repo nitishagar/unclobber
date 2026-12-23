@@ -1,21 +1,5 @@
 import path from "node:path";
-import { expandHome, formatLocalTime, isInside } from "./util.js";
-
-function stripHeredocs(command) {
-  const lines = String(command || "").split("\n");
-  const kept = [];
-  let delimiter = null;
-  for (const line of lines) {
-    if (delimiter !== null) {
-      if (line.trim() === delimiter) delimiter = null;
-      continue;
-    }
-    kept.push(line);
-    const m = /(?<!<)<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?/.exec(line);
-    if (m) delimiter = m[1];
-  }
-  return kept.join("\n");
-}
+import { expandHome, formatLocalTime, isInside, stripHeredocs } from "./util.js";
 
 function splitSegments(command) {
   const segments = [];
