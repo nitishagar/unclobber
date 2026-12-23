@@ -167,6 +167,12 @@ test("What it reads: Codex sessions (apply_patch and shell output)", () => {
 test("What it reads: Git (HEAD, index, reflog reset, stash, worktree)", () => {
   const ws = makeWorkspace();
   try {
+    // The path is also named by the agent's ls output: a sibling-worktree copy
+    // counts only with other evidence that the path existed in this project.
+    claudeWriteLog(ws, [
+      toolUse("l1", "Bash", { command: "ls" }, 0, ws.project),
+      toolResult("l1", "worktree-copy.txt\n", 1, ws.project),
+    ]);
     initGitRepo(ws.project);
     writeFiles(ws.project, { "head.txt": "from head\n" });
     git(ws.project, ["add", "."]);
@@ -428,6 +434,7 @@ test("Quick start: every CLI form shown in README, --help, SKILL.md and the site
     assert.equal(fs.existsSync(path.join(ws.base, "recovered", "src/auth.ts")), true);
 
     const diff = spawnSync("diff", ["-r", ws.project, side], { encoding: "utf8" });
+    assert.equal(diff.error, undefined, "diff must be installed for this check");
     assert.notEqual(diff.status, 2, "diff -r (README/site) must run"); // 0 = same, 1 = differences
   } finally {
     cleanup(ws);

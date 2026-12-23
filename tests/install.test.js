@@ -122,7 +122,8 @@ test("workflow: release tag guard compares the plugin and marketplace versions",
 });
 
 test("pack contents: no tests, no .claude-plugin, SPEC and README included", () => {
-  const r = run("npm", ["pack", "--dry-run", "--json"], { cwd: ROOT });
+  const cache = path.join(tmpdir(), "npm-cache");
+  const r = run("npm", ["pack", "--dry-run", "--json"], { cwd: ROOT, env: { ...process.env, npm_config_cache: cache } });
   assert.equal(r.status, 0, r.stderr);
   const info = Object.values(JSON.parse(r.stdout))[0];
   const files = info.files.map((f) => f.path).sort();
