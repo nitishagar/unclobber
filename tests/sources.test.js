@@ -12,6 +12,7 @@ import {
   parseJson,
   runCli,
   sha256,
+  toolResult,
   toolUse,
   writeEditorHistory,
   writeFiles,
@@ -93,6 +94,14 @@ test("Git: a sibling worktree copy is offered for a file missing in the target",
     const sibling = path.join(ws.base, "sibling-wt");
     git(ws.project, ["worktree", "add", "-q", "-b", "side", sibling]);
     writeFiles(sibling, { "src/untracked-in-wt.ts": "export const sibling = true;\n" });
+    // A worktree copy alone does not prove the path ever existed here.
+    const alone = parseJson(runCli(ws, ["--json", ws.project]).stdout);
+    assert.equal(alone.files.some((x) => x.path === "src/untracked-in-wt.ts"), false, JSON.stringify(alone.files));
+    // With log evidence that the path existed, the worktree copy supplies the content.
+    claudeWriteLog(ws, [
+      toolUse("b1", "Bash", { command: "ls src" }, 10, ws.project),
+      toolResult("b1", "untracked-in-wt.ts\n", 11, ws.project),
+    ]);
     const scan = runCli(ws, ["--json", ws.project]);
     const j = parseJson(scan.stdout);
     const f = j.files.find((x) => x.path === "src/untracked-in-wt.ts");
