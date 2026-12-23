@@ -246,12 +246,12 @@ test("install: the npm pack tarball runs via npx in a clean directory", (t) => {
   assert.deepEqual(fs.readdirSync(clean), [], "npx must not write into the project directory");
 });
 
-test("install: npx github:nitishagar/unclobber --version", { timeout: 300_000 }, (t) => {
+test("install: npx --allow-git=all github:nitishagar/unclobber --version", { timeout: 300_000 }, (t) => {
   const probe = spawnSync("git", ["ls-remote", REPO_URL, "HEAD"], { encoding: "utf8", timeout: 30_000 });
   if (probe.status !== 0) return t.skip("github.com is not reachable from this machine");
   const dir = tmpdir();
-  const env = { ...isolatedEnv(dir), npm_config_allow_git: "all" };
-  const r = run("npx", ["--yes", "github:nitishagar/unclobber", "--version"], { cwd: dir, env, timeout: 240_000 });
+  const env = isolatedEnv(dir);
+  const r = run("npx", ["--yes", "--allow-git=all", "github:nitishagar/unclobber", "--version"], { cwd: dir, env, timeout: 240_000 });
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /^unclobber \d+\.\d+\.\d+$/m);
 });
