@@ -295,10 +295,12 @@ export function parseCauses(event, { home } = {}) {
       } else if (subcommand === "rm") {
         for (const p of gargs.filter((a) => !a.startsWith("-") && a !== "--")) addTarget(targets, p, gitCwd, "delete", true, home);
       } else if (subcommand === "stash") {
+        const action = gargs[0] || "";
+        if (["pop", "apply", "branch", "list", "show", "drop", "clear"].includes(action)) continue;
         const dashDash = gargs.indexOf("--");
         let paths = dashDash >= 0 ? gargs.slice(dashDash + 1) : [];
         if (!paths.length) {
-          const ai = gargs.findIndex((a) => a === "push" || a === "save");
+          const ai = gargs.indexOf("push");
           if (ai >= 0) {
             for (let k = ai + 1; k < gargs.length; k++) {
               const a = gargs[k];
@@ -312,11 +314,11 @@ export function parseCauses(event, { home } = {}) {
           }
         }
         if (paths.length) for (const p of paths) addGitChange(p);
-        else if (!["list", "show", "drop", "clear"].includes(gargs[0])) addTarget(targets, ".", gitCwd, "both", true, home);
-      } else if (subcommand === "apply") {
-        const includes = gargs.filter((a) => a.startsWith("--include=")).map((a) => a.slice("--include=".length));
-        if (includes.length) for (const p of includes) addGitChange(p);
         else addTarget(targets, ".", gitCwd, "both", true, home);
+      } else if (subcommand === "apply") {
+        const dry = gargs.some((a) => /^--(?:check|stat|numstat|summary)\b/.test(a));
+        const includes = gargs.filter((a) => a.startsWith("--include=")).map((a) => a.slice("--include=".length));
+        if (!dry) for (const p of includes) addGitChange(p);
       }
       continue;
     }

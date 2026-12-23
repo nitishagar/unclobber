@@ -67,7 +67,7 @@ function isToolFailure(block, text) {
 
 function commandNeverRan(text) {
   const t = String(text || "").trimStart();
-  return /^(?:<tool_use_error>\s*)?(?:The user doesn't want to take this action|Claude requested permissions|Permission to use .* has been denied|Tool use rejected|Command rejected|exec command rejected by user|patch rejected by user|rejected by user)/i.test(t);
+  return /^(?:<tool_use_error>\s*)?(?:The user doesn't want to proceed with this tool use|The user doesn't want to take this action|Claude requested permissions|Permission to use .* has been denied|Tool use rejected|Command rejected|exec command rejected by user|patch rejected by user|rejected by user)/i.test(t);
 }
 
 function renameOnDisk(r) {

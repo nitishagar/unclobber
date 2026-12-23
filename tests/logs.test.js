@@ -804,3 +804,36 @@ test("F8 causes: git apply --include emits changed", () => {
     cleanup(ws);
   }
 });
+
+// ---------------------------------------------------------------- Follow-up review 2
+
+test("F9 causes: stash pop/apply/branch and git apply are not whole-tree changes", () => {
+  const ws = makeWorkspace();
+  try {
+    for (const cmd of ["git stash pop", "git stash apply", "git apply x.patch", "git stash branch b", "git apply --check x.patch"]) {
+      assert.deepEqual(parseShellEffects(cmd, ws.project, { home: ws.home }).changed, [], cmd);
+      assert.equal(parseCauses({ command: cmd, cwd: ws.project, timestamp: 1 }, { home: ws.home }).length, 0, cmd);
+    }
+    const bare = parseCauses({ command: "git stash -u", cwd: ws.project, timestamp: 1 }, { home: ws.home });
+    assert.equal(bare[0].targets[0].path, ws.project, "a bare stash still hides work");
+    const popRef = parseCauses({ command: "git stash pop -- stash@{0}", cwd: ws.project, timestamp: 1 }, { home: ws.home });
+    assert.equal(popRef.length, 0, "stash@{0} is not a path");
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test("F10 Claude: a rejected tool use with the standard wording emits no changed", () => {
+  const ws = makeWorkspace();
+  try {
+    const abs = path.join(ws.project, "a.ts");
+    claudeWriteLog(ws, [
+      toolUse("s", "Bash", { command: "sed -i s/v1/v2/ a.ts" }, 5, ws.project),
+      claudeResult("s", "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed.", 6, { isError: true }),
+    ]);
+    const { events } = scanClaudeFixture(ws);
+    assert.equal(events.filter((e) => e.kind === "changed" && e.path === abs).length, 0);
+  } finally {
+    cleanup(ws);
+  }
+});
