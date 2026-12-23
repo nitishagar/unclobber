@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { expandHome, formatLocalTime, isInside, stripHeredocs } from "./util.js";
 
@@ -96,6 +97,16 @@ function makeTarget(token, cwd, mode, recursive, home) {
 function addTarget(targets, token, cwd, mode, recursive, home) {
   const t = makeTarget(token, cwd, mode, recursive, home);
   if (t) targets.push(t);
+  return t;
+}
+
+function resolveMvDest(srcAbs, destAbs, destTok, srcCount) {
+  let isDir = false;
+  try {
+    if (fs.existsSync(destAbs)) isDir = fs.statSync(destAbs).isDirectory();
+  } catch {}
+  if (!isDir && (String(destTok || "").endsWith("/") || srcCount > 1)) isDir = true;
+  return isDir ? path.join(destAbs, path.basename(srcAbs)) : destAbs;
 }
 
 function parseGit(tokens, startIdx, cwd, home, relativeCwdForGit) {
@@ -128,9 +139,9 @@ function parseGit(tokens, startIdx, cwd, home, relativeCwdForGit) {
 
 function addOverwriteRedirects(tokens, cwd, targets, home) {
   for (let i = 0; i < tokens.length; i++) {
-    if (tokens[i] === ">") {
+    if (tokens[i] === ">" || tokens[i] === ">>") {
       const target = tokens[i + 1];
-      if (target && !target.startsWith("&")) addTarget(targets, target, cwd, "overwrite", false, home);
+      if (target && !target.startsWith("&")) addTarget(targets, target, cwd, tokens[i] === ">" ? "overwrite" : "append", false, home);
     }
   }
 }
@@ -166,9 +177,19 @@ export function parseCauses(event, { home } = {}) {
     }
     if (cmd === "mv") {
       if (nonFlags.length >= 2) {
-        for (const a of nonFlags.slice(0, -1)) addTarget(targets, a, cwd, "delete", true, home);
-        addTarget(targets, nonFlags[nonFlags.length - 1], cwd, "overwrite", false, home);
+        const destTok = nonFlags[nonFlags.length - 1];
+        const destT = makeTarget(destTok, cwd, "overwrite", false, home);
+        for (const a of nonFlags.slice(0, -1)) {
+          const t = addTarget(targets, a, cwd, "delete", true, home);
+          if (t && destT && !t.prefix && !destT.prefix && event.failed !== true) t.movedTo = resolveMvDest(t.path, destT.path, destTok, nonFlags.length - 1);
+        }
+        if (destT) targets.push(destT);
       }
+      continue;
+    }
+    if (cmd === "tee") {
+      const append = args.includes("-a") || args.includes("--append");
+      for (const a of nonFlags) addTarget(targets, a, cwd, append ? "append" : "overwrite", false, home);
       continue;
     }
     if (cmd === "cp") {
@@ -199,10 +220,34 @@ export function parseCauses(event, { home } = {}) {
         if (a.startsWith("-") || a === "!" || a === "(") break;
         bases.push(a);
       }
+      const match = { names: [], inames: [], paths: [] };
+      for (let k = 0; k < args.length; k++) {
+        if (args[k] === "-name" && args[k + 1]) match.names.push(args[k + 1]);
+        else if (args[k] === "-iname" && args[k + 1]) match.inames.push(args[k + 1]);
+        else if (args[k] === "-path" && args[k + 1]) match.paths.push(args[k + 1]);
+      }
+      const hasMatch = match.names.length || match.inames.length || match.paths.length;
+      const addFind = (b) => {
+        const t = addTarget(targets, b, cwd, "delete", true, home);
+        if (t && hasMatch) t.match = match;
+      };
       const deletes = args.includes("-delete") || args.some((a) => /(?:^|\/)(rm|unlink)$/.test(a));
       if (deletes) {
-        if (!bases.length) addTarget(targets, ".", cwd, "delete", true, home);
-        for (const b of bases) addTarget(targets, b, cwd, "delete", true, home);
+        if (!bases.length) addFind(".");
+        for (const b of bases) addFind(b);
+      }
+      continue;
+    }
+    if (cmd === "xargs") {
+      const depth = event._xargsDepth || 0;
+      if (depth < 3) {
+        const start = args.findIndex((a) => !a.startsWith("-") && !/^\d+$/.test(a) && a !== "{}");
+        if (start >= 0) {
+          const subCommand = args.slice(start).filter((a) => a !== "{}").join(" ");
+          const subCauses = parseCauses({ ...event, command: subCommand, _xargsDepth: depth + 1 }, { home });
+          if (subCauses.length) for (const c of subCauses) targets.push(...c.targets);
+          else if (/^\s*(?:sudo\s+)?rm\b/.test(subCommand)) addTarget(targets, ".", cwd, "delete", true, home);
+        }
       }
       continue;
     }
@@ -260,6 +305,7 @@ export function parseCauses(event, { home } = {}) {
     cwd: baseCwd,
     command,
     commandDisplay: event.commandDisplay || command,
+    failed: event.failed === true,
   };
   return [{ ...meta, type: "bash", targets: dedupeTargets(targets) }];
 }
@@ -276,21 +322,86 @@ function dedupeTargets(targets) {
   return out;
 }
 
+export function parseShellEffects(command, cwd, { home } = {}) {
+  const causes = parseCauses({ command, cwd, source: "shell" }, { home });
+  const changed = [];
+  const renames = [];
+  for (const c of causes) {
+    for (const t of c.targets) {
+      if (t.mode === "overwrite" || t.mode === "append") {
+        changed.push({ path: t.path, description: t.mode === "append" ? "appended by shell command" : "changed by shell command" });
+      }
+      if (t.movedTo) renames.push({ fromPath: t.path, path: t.movedTo, description: "renamed by shell command" });
+    }
+  }
+  const dedupe = (arr) => {
+    const seen = new Set();
+    return arr.filter((x) => {
+      const key = `${x.path}|${x.fromPath || ""}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  };
+  return { changed: dedupe(changed), renames: dedupe(renames) };
+}
+
+function globToRegExp(pattern) {
+  let re = "^";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "*") re += ".*";
+    else if (ch === "?") re += ".";
+    else if (ch === "[") {
+      const end = pattern.indexOf("]", i + 1);
+      if (end > i) {
+        let cls = pattern.slice(i + 1, end);
+        if (cls.startsWith("!")) cls = "^" + cls.slice(1);
+        re += "[" + cls.replace(/\\/g, "\\\\") + "]";
+        i = end;
+      } else re += "\\[";
+    } else re += /[.+^${}()|\\]/.test(ch) ? "\\" + ch : ch;
+  }
+  try {
+    return new RegExp(re + "$");
+  } catch {
+    return null;
+  }
+}
+
+function globMatch(pattern, value) {
+  const re = globToRegExp(pattern);
+  return re ? re.test(value) : false;
+}
+
+function matchesFind(match, base, abs) {
+  const rel = path.relative(base, abs).split(path.sep).join("/");
+  const baseName = path.basename(abs);
+  if (match.names?.length && !match.names.every((p) => globMatch(p, baseName))) return false;
+  if (match.inames?.length && !match.inames.every((p) => globMatch(p.toLowerCase(), baseName.toLowerCase()))) return false;
+  if (match.paths?.length && !match.paths.every((p) => globMatch(p, rel) || globMatch(p, abs))) return false;
+  return true;
+}
+
 export function causeMatchesTarget(cause, absPath, { modes = ["delete", "overwrite", "both"], recursive = true } = {}) {
+  const abs = path.resolve(absPath);
   for (const t of cause.targets || []) {
     if (!modes.includes(t.mode)) continue;
     if (cause.type === "write") {
-      if (path.resolve(t.path) === path.resolve(absPath)) return true;
+      if (path.resolve(t.path) === abs) return true;
       continue;
     }
-    if (t.prefix) {
-      if (path.resolve(absPath).startsWith(t.path)) return true;
-    } else if (path.resolve(absPath) === path.resolve(t.path)) {
-      return true;
-    } else if ((recursive || t.recursive) && t.recursive !== false) {
-      const rel = path.relative(t.path, absPath);
-      if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) return true;
+    const target = path.resolve(t.path);
+    let matched = false;
+    if (t.prefix) matched = abs === target || abs.startsWith(target + path.sep);
+    else if (abs === target) matched = true;
+    else if (t.recursive !== false && (recursive || t.recursive)) {
+      const rel = path.relative(target, abs);
+      if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) matched = true;
     }
+    if (!matched) continue;
+    if (t.match && !matchesFind(t.match, target, abs)) continue;
+    return true;
   }
   return false;
 }

@@ -28,9 +28,25 @@ Not scanned: Codex (no sessions found)
 Nothing was changed. Next: npx unclobber restore
 ```
 
-## Usage
+## Install
 
 Requires Node 20+.
+
+```sh
+npx unclobber
+```
+
+In Claude Code, add the marketplace and install the plugin:
+
+```
+/plugin marketplace add nitishagar/unclobber
+/plugin install unclobber@unclobber
+```
+
+If the npm package is unavailable, run it straight from GitHub:
+`npx github:nitishagar/unclobber`.
+
+## Usage
 
 ```sh
 npx unclobber [dir]                 # scan and report (default: cwd)
@@ -44,11 +60,13 @@ Global flags: `--since <ISO time|2h|30m>`, `--session <id>`, `--json`, `-h`, `-v
 
 Exit codes: `0` nothing lost or everything lost is Full · `1` some file is Partial
 or Gone, or a restore left one behind · `2` scan/restore/usage error. Restore reports
-every skipped Gone/Partial file rather than silently dropping it.
+every skipped file (Gone, Partial without the flag, a destination collision or a
+failed write) rather than silently dropping it.
 
 Restoring writes only inside its new output directory (mode `0700`, files `0600`),
 re-reads every file to verify its SHA-256, and writes `RECOVERY.md` with the source,
-time and hash of each copy. `--out` is refused if it exists or is inside the project.
+time and hash of each copy (if a recovered file is itself named `RECOVERY.md`, the
+manifest gets the next free name and the CLI prints it). `--out` is refused if it exists or is inside the project.
 There is no `--in-place` and no automatic copy-back; you compare the side folder and
 copy what you choose:
 
@@ -67,6 +85,9 @@ diff -r "/path/to/project" "/path/to/project.unclobber-20261223-140211"
 | VS Code / Cursor local history | `~/.config/{Code,Cursor,VSCodium,...}/User/History` and VS Code/Cursor server history (Linux paths in v0.1) | saved versions with timestamps |
 | Shell history | `$HISTFILE`, `~/.bash_history`, `~/.zsh_history` | possible cause only (never content) |
 
+Git copies are restored exactly as stored in the object database; Git's
+`core.autocrlf`/`.gitattributes` end-of-line conversion is not applied.
+
 Missing or unreadable sources are reported as `Not scanned`, never fatal. Logs are
 data: nothing in a log is executed. Terminal control characters are escaped in
 reports; likely secrets in commands are redacted and heredoc bodies are stripped from
@@ -79,9 +100,9 @@ hashes and sizes.
 - **FULL** — complete content (Write, snapshot, editor history, git object) with no
   failed later edit. It is the last known content, not a guarantee of the final
   unsaved keystrokes.
-- **PARTIAL** — fragments such as `Read` output, a shell `cat`/`sed` fragment, or a
-  later patch that no longer matched exactly. Restore only with `--include-partial`
-  and check `.partial` before using it.
+- **PARTIAL** — fragments such as `Read` output, a shell `cat`/`sed` fragment, a
+  later patch that no longer matched exactly, or a later change that was not captured.
+  Restore only with `--include-partial` and check `.partial` before using it.
 - **GONE** — the path is known to have existed (for example from `ls` output) but no
   content survives with the available evidence.
 
@@ -90,6 +111,9 @@ a destructive event (whole-file `Write`, `rm`, `mv`, `git clean/reset/checkout/r
 `>` truncation, etc.) replaced content that is still on disk. Intentional changes can
 look like accidents too, so `unclobber` shows the cause and the old content is only
 written to the side folder; the working file is left alone.
+
+A rename is not a loss: `mv` reports the destination with the source's content, and
+the source is not listed when the destination exists or is itself reported.
 
 ## Safety invariants (tested)
 
@@ -108,12 +132,13 @@ written to the side folder; the working file is left alone.
 
 `skills/unclobber/SKILL.md` ships in this repo so the agent that caused the loss can
 run the same scan itself (`unclobber --json`), explain the report, and ask before
-restoring into a side folder. It tells the agent to stop writing, never copy files
-back, and never run `git gc`, `git clean`, `git reset` or `git stash`.
+restoring into a side folder. The Claude Code plugin installs the same skill. It
+tells the agent to stop writing, never copy files back, and never run `git gc`,
+`git clean`, `git reset` or `git stash`.
 
 ## Landing page
 
-The static landing page lives in [`site/`](site/) and is deployed to
+The static landing page lives in [`site/`](https://github.com/nitishagar/unclobber/tree/main/site) and is deployed to
 [unclobber.applair.in](https://unclobber.applair.in) as a Cloudflare Workers
 static-assets project (`wrangler.jsonc`). It has no external assets, fonts,
 analytics or network requests.
@@ -134,8 +159,8 @@ npm pack --dry-run
 ```
 
 The initial specification direction came from a Claude Code session on 23 Dec 2026
-and is saved verbatim at [`docs/SPEC.md`](docs/SPEC.md). The research brief and
-go/no-go framing are summarised in [`docs/GATE-TEST.md`](docs/GATE-TEST.md).
+and is saved verbatim at [`docs/SPEC.md`](https://github.com/nitishagar/unclobber/blob/main/docs/SPEC.md). The research brief and
+go/no-go framing are summarised in [`docs/GATE-TEST.md`](https://github.com/nitishagar/unclobber/blob/main/docs/GATE-TEST.md).
 
 ## Not in v1
 
@@ -145,4 +170,4 @@ recovery; no macOS/Windows-specific adapters, other agents, TUI, web-app UI or a
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/nitishagar/unclobber/blob/main/LICENSE).

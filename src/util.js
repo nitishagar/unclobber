@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isUtf8 } from "node:buffer";
 
 export function sha256(input) {
   return crypto.createHash("sha256").update(input).digest("hex");
@@ -43,8 +44,21 @@ export function redactSecrets(input) {
   let s = String(input ?? "");
   s = s.replace(/\b(?:github_pat_[A-Za-z0-9_]{20,})\b/g, "[redacted]");
   s = s.replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b/g, "[redacted]");
+  s = s.replace(/\bglpat-[A-Za-z0-9_-]{16,}\b/g, "[redacted]");
   s = s.replace(/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}\b/g, "[redacted]");
   s = s.replace(/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, "[redacted]");
+  s = s.replace(/(\b[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s/:@]+:)([^@\s]+)@/g, "$1[redacted]@");
+  s = s.replace(
+    /(\b[A-Za-z0-9_]*(?:_KEY|SECRET|PASSWORD|PASSWD|TOKEN|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL)[A-Za-z0-9_]*\s*[=:]\s*)(["']?)([^\s"'`;|&]{6,})\2/gi,
+    (match, prefix, quote, value) => {
+      const name = prefix.replace(/\s*[=:]\s*$/, "");
+      if (/(?:FILE|PATH|DIR|DIRECTORY)$/i.test(name)) return match;
+      if (/^(?:\/|~|\.\/)/.test(value)) return match;
+      return `${prefix}${quote}[redacted]${quote}`;
+    },
+  );
+  s = s.replace(/(\bcurl\b[^\n;|&]*?\s-u\s+[^\s:]+:)(\S+)/gi, "$1[redacted]");
+  s = s.replace(/(\bmysql\b[^\n;|&]*?\s-p)(\S+)/gi, "$1[redacted]");
   s = s.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}/gi, "$1 [redacted]");
   s = s.replace(/((?:api[_-]?key|access[_-]?token|token|secret|password|passwd|authorization)\s*[=:]\s*)(["']?)[^\s"'`;|&]{6,}\2/gi, "$1[redacted]");
   s = s.replace(/([?&](?:token|key|apikey|api_key|access_token|secret|password)=)[^&\s]+/gi, "$1[redacted]");
@@ -133,7 +147,8 @@ export function timeAgo(thenMs, refMs = Date.now()) {
 
 export function readTextFile(file) {
   try {
-    return fs.readFileSync(file, "utf8");
+    const buf = fs.readFileSync(file);
+    return isUtf8(buf) ? buf.toString("utf8") : buf;
   } catch {
     return null;
   }

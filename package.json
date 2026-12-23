@@ -2,6 +2,15 @@
   "name": "unclobber",
   "version": "0.1.0",
   "description": "Rescue files a coding agent deleted or overwrote — after the accident, with nothing installed beforehand.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nitishagar/unclobber.git"
+  },
+  "homepage": "https://unclobber.applair.in",
+  "bugs": {
+    "url": "https://github.com/nitishagar/unclobber/issues"
+  },
+  "author": "Nitish Agarwal",
   "type": "module",
   "bin": {
     "unclobber": "bin/unclobber.js"
