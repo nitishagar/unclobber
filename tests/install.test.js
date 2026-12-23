@@ -23,6 +23,15 @@ function tmpdir() {
   return dir;
 }
 
+function writeManifests(dir, { pluginVersion = "0.1.0", marketplaceVersion = null } = {}) {
+  const manifestDir = path.join(dir, ".claude-plugin");
+  fs.mkdirSync(manifestDir, { recursive: true });
+  fs.writeFileSync(path.join(manifestDir, "plugin.json"), JSON.stringify({ name: "unclobber", version: pluginVersion }));
+  const marketplace = { name: "unclobber", owner: { name: "Test" }, plugins: [{ name: "unclobber", source: "." }] };
+  if (marketplaceVersion) marketplace.version = marketplaceVersion;
+  fs.writeFileSync(path.join(manifestDir, "marketplace.json"), JSON.stringify(marketplace));
+}
+
 function runNode(args, opts = {}) {
   const r = spawnSync(process.execPath, args, { encoding: "utf8", timeout: 30_000, ...opts });
   return { status: r.status, stdout: r.stdout || "", stderr: r.stderr || "" };
@@ -53,6 +62,8 @@ test("workflow: release runs only on v* tags, checks, guards tag/version and pub
   assert.match(y, /contents:\s*read/);
   assert.match(y, /needs:\s*check/);
   assert.match(y, /run:\s*node \.github\/scripts\/check-release\.mjs/);
+  assert.match(y, /npm view "unclobber@\$\{version\}" version/);
+  assert.match(y, /if:\s*steps\.published\.outputs\.published != 'true'/);
   assert.match(y, /run:\s*npm publish\s*$/m);
   assert.doesNotMatch(y, /NPM_TOKEN|npm_token|secrets\./i, "release must not use a stored npm token");
   assert.doesNotMatch(y, /--provenance/, "trusted publishing adds provenance automatically");
@@ -62,6 +73,7 @@ test("workflow: release tag guard accepts a matching tag and repository", () => 
   const dir = tmpdir();
   const pkg = path.join(dir, "package.json");
   fs.writeFileSync(pkg, JSON.stringify({ name: "unclobber", version: "0.1.0", repository: { type: "git", url: `git+${REPO_URL}.git` } }));
+  writeManifests(dir);
   const r = runNode([path.join(ROOT, ".github/scripts/check-release.mjs"), pkg, "v0.1.0"]);
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /matches package 0\.1\.0/);
@@ -71,6 +83,7 @@ test("workflow: release tag guard refuses a mismatched tag", () => {
   const dir = tmpdir();
   const pkg = path.join(dir, "package.json");
   fs.writeFileSync(pkg, JSON.stringify({ name: "unclobber", version: "0.1.0", repository: REPO_URL }));
+  writeManifests(dir);
   const r = runNode([path.join(ROOT, ".github/scripts/check-release.mjs"), pkg, "v0.1.1"]);
   assert.equal(r.status, 1);
   assert.match(r.stderr, /does not match package version/);
@@ -80,15 +93,48 @@ test("workflow: release tag guard refuses a missing or foreign repository", () =
   const dir = tmpdir();
   const missing = path.join(dir, "missing.json");
   fs.writeFileSync(missing, JSON.stringify({ name: "unclobber", version: "0.1.0" }));
+  writeManifests(path.dirname(missing));
   const a = runNode([path.join(ROOT, ".github/scripts/check-release.mjs"), missing, "v0.1.0"]);
   assert.equal(a.status, 1);
   assert.match(a.stderr, /no "repository" field/);
 
   const foreign = path.join(dir, "foreign.json");
   fs.writeFileSync(foreign, JSON.stringify({ name: "unclobber", version: "0.1.0", repository: "https://github.com/someone/fork" }));
+  writeManifests(path.dirname(foreign));
   const b = runNode([path.join(ROOT, ".github/scripts/check-release.mjs"), foreign, "v0.1.0"]);
   assert.equal(b.status, 1);
   assert.match(b.stderr, /does not match/);
+});
+
+test("workflow: release tag guard compares the plugin and marketplace versions", () => {
+  const dir = tmpdir();
+  const pkg = path.join(dir, "package.json");
+  fs.writeFileSync(pkg, JSON.stringify({ name: "unclobber", version: "0.1.0", repository: REPO_URL }));
+  writeManifests(dir, { pluginVersion: "0.1.1" });
+  const plugin = runNode([path.join(ROOT, ".github/scripts/check-release.mjs"), pkg, "v0.1.0"]);
+  assert.equal(plugin.status, 1);
+  assert.match(plugin.stderr, /plugin\.json version 0\.1\.1 does not match/);
+
+  writeManifests(dir, { marketplaceVersion: "0.1.2" });
+  const market = runNode([path.join(ROOT, ".github/scripts/check-release.mjs"), pkg, "v0.1.0"]);
+  assert.equal(market.status, 1);
+  assert.match(market.stderr, /marketplace\.json version 0\.1\.2 does not match/);
+});
+
+test("pack contents: no tests, no .claude-plugin, SPEC and README included", () => {
+  const r = run("npm", ["pack", "--dry-run", "--json"], { cwd: ROOT });
+  assert.equal(r.status, 0, r.stderr);
+  const info = Object.values(JSON.parse(r.stdout))[0];
+  const files = info.files.map((f) => f.path).sort();
+  assert.ok(files.includes("bin/unclobber.js"), files.join(", "));
+  assert.ok(files.includes("src/cli.js"));
+  assert.ok(files.includes("skills/unclobber/SKILL.md"));
+  assert.ok(files.includes("docs/SPEC.md"));
+  assert.ok(files.includes("README.md"));
+  assert.ok(files.includes("LICENSE"));
+  assert.ok(files.includes("package.json"));
+  assert.equal(files.some((f) => f.startsWith("tests/")), false, "tests must not be packed");
+  assert.equal(files.some((f) => f.startsWith(".claude-plugin/")), false, ".claude-plugin is repo metadata, not package content");
 });
 
 test("community docs: no email addresses and the required policy text", () => {
@@ -112,11 +158,13 @@ test("issue forms: bug and recovery-miss warn against raw agent logs and secrets
   assert.equal(fs.existsSync(path.join(ROOT, ".github/pull_request_template.md")), true);
 });
 
-test("changelog: 0.1.0 is marked unreleased and no doc claims an npm release", () => {
+test("changelog: 0.1.0 is dated and no doc claims an npm release", () => {
   const ch = read("CHANGELOG.md");
   assert.match(ch, /0\.1\.0/);
-  assert.match(ch, /Unreleased/i);
-  assert.match(ch, /Not yet published to npm/i);
+  assert.match(ch, /2026-12-23/);
+  assert.doesNotMatch(ch, /Unreleased/i);
+  assert.doesNotMatch(ch, /not yet published/i);
+  assert.match(ch, /### Fixed/);
   const owned = ["CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "CODE_OF_CONDUCT.md"];
   for (const rel of owned) {
     assert.doesNotMatch(read(rel), /is available on npm|has been published to npm|npm install -g unclobber/i, rel);

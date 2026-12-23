@@ -40,5 +40,17 @@ jobs:
           package-manager-cache: false
       - name: Verify tag, version and repository
         run: node .github/scripts/check-release.mjs
+      - name: Check whether this version is already on npm
+        id: published
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if npm view "unclobber@${version}" version >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::unclobber@${version} is already on npm; skipping publish (the first publish is done by hand)."
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            echo "unclobber@${version} is not on npm yet; publishing."
+          fi
       - name: Publish
+        if: steps.published.outputs.published != 'true'
         run: npm publish

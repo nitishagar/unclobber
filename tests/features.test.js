@@ -164,22 +164,19 @@ test("What it reads: Codex sessions (apply_patch and shell output)", () => {
   }
 });
 
-test("What it reads: Git (HEAD, index, reflog, stash, worktree)", () => {
+test("What it reads: Git (HEAD, index, reflog reset, stash, worktree)", () => {
   const ws = makeWorkspace();
   try {
-    // A destructive command is the cause; without one, reflog-only history is
-    // deliberately not reported as lost (the file may have been deleted on purpose).
-    claudeWriteLog(ws, [
-      toolUse("c1", "Bash", { command: `rm -rf ${ws.project}` }, 100000, ws.project),
-      toolResult("c1", "", 100001, ws.project),
-    ]);
     initGitRepo(ws.project);
-    writeFiles(ws.project, { "head.txt": "from head\n", "reflog.txt": "old reflog\n" });
+    writeFiles(ws.project, { "head.txt": "from head\n" });
     git(ws.project, ["add", "."]);
     git(ws.project, ["commit", "-qm", "one"]);
-    fs.rmSync(path.join(ws.project, "head.txt"));
-    git(ws.project, ["rm", "-q", "reflog.txt"]);
+    writeFiles(ws.project, { "resetme.txt": "from reset\n" });
+    git(ws.project, ["add", "."]);
     git(ws.project, ["commit", "-qm", "two"]);
+    git(ws.project, ["reset", "-q", "--hard", "HEAD~1"]); // drops resetme.txt; the reflog reset names it
+
+    fs.rmSync(path.join(ws.project, "head.txt"));
 
     writeFiles(ws.project, { "indexed.txt": "from index\n" });
     git(ws.project, ["add", "indexed.txt"]);
@@ -198,7 +195,8 @@ test("What it reads: Git (HEAD, index, reflog, stash, worktree)", () => {
     const sources = (p) => (byPath[p]?.evidence || []).map((e) => e.source);
     assert.ok(sources("head.txt").includes("git-head"), "HEAD");
     assert.ok(sources("indexed.txt").includes("git-index"), "index");
-    assert.ok(sources("reflog.txt").includes("git-reflog"), "reflog");
+    assert.ok(sources("resetme.txt").includes("git-reflog"), "reflog reset");
+    assert.match(byPath["resetme.txt"].description, /reflog reset/);
     assert.ok(sources("stashed.txt").includes("git-stash"), "stash");
     assert.equal(byPath["worktree-copy.txt"].status, "Full");
     assert.ok(sources("worktree-copy.txt").includes("git-worktree"), "worktree");
@@ -207,7 +205,7 @@ test("What it reads: Git (HEAD, index, reflog, stash, worktree)", () => {
   }
 });
 
-test("What it reads: Git unnamed loose objects outside totals", { todo: "src/sources/git.js:268 drops plain unnamed blobs (unowned file; see oss-report.md Requests)" }, () => {
+test("What it reads: Git unnamed loose objects outside totals", () => {
   const ws = makeWorkspace();
   try {
     initGitRepo(ws.project);
@@ -217,7 +215,9 @@ test("What it reads: Git unnamed loose objects outside totals", { todo: "src/sou
     const loose = spawnSync("git", ["hash-object", "-w", "--stdin"], { cwd: ws.project, input: "loose object\n", encoding: "utf8" });
     assert.equal(loose.status, 0);
     const j = parseJson(runPacked(ws, ["--json", ws.project]).stdout);
-    assert.ok(j.unnamedGitObjects.length >= 1, "a loose unreachable blob should be listed outside the totals");
+    assert.equal(j.unnamedGitObjects.length, 1);
+    assert.equal(j.unnamedGitObjects[0].sha, loose.stdout.trim());
+    assert.equal(j.unnamedGitObjects[0].type, "blob");
   } finally {
     cleanup(ws);
   }
@@ -260,6 +260,175 @@ test("What it reads: Shell history gives a possible cause only, never content", 
         if (e.source === "shell-history") assert.equal(e.sha256, null, "shell history must never supply content");
       }
     }
+  } finally {
+    cleanup(ws);
+  }
+});
+
+// ---- New README statements -------------------------------------------------
+
+test("A rename is not a loss: mv reports the destination with the source content", () => {
+  const ws = makeWorkspace();
+  try {
+    const oldPath = path.join(ws.project, "src/old.ts");
+    const newPath = path.join(ws.project, "src/new.ts");
+    claudeWriteLog(ws, [
+      toolUse("w1", "Write", { file_path: oldPath, content: "renamed content\n" }, 0, ws.project),
+      toolResult("w1", "ok", 1, ws.project),
+      toolUse("b1", "Bash", { command: `mv ${oldPath} ${newPath}` }, 2, ws.project),
+      toolResult("b1", "", 3, ws.project),
+    ]);
+    writeFiles(ws.project, { "src/new.ts": "renamed content\n" });
+    const existing = parseJson(runPacked(ws, ["--json", ws.project]).stdout);
+    assert.equal(existing.counts.lost, 0, "the source is not listed when the destination exists");
+
+    fs.rmSync(newPath);
+    const missing = parseJson(runPacked(ws, ["--json", ws.project]).stdout);
+    assert.deepEqual(missing.files.map((f) => f.path), ["src/new.ts"]);
+    assert.equal(missing.files[0].sha256, sha256("renamed content\n"));
+    assert.match(missing.files[0].description, /rename from .*src\/old\.ts/);
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test("A later change that was not captured is Partial", () => {
+  const ws = makeWorkspace();
+  try {
+    const abs = path.join(ws.project, "src/changed.ts");
+    claudeWriteLog(ws, [
+      toolUse("w1", "Write", { file_path: abs, content: "a\nb\n" }, 0, ws.project),
+      toolResult("w1", "ok", 1, ws.project),
+      toolUse("b1", "Bash", { command: `sed -i 's/a/A/' ${abs}` }, 2, ws.project),
+      toolResult("b1", "", 3, ws.project),
+    ]);
+    const j = parseJson(runPacked(ws, ["--json", ws.project]).stdout);
+    assert.equal(j.files[0].status, "Partial");
+    assert.match(j.files[0].description, /later change was not captured/);
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test("Git binary copies are restored byte-exact", () => {
+  const ws = makeWorkspace();
+  try {
+    initGitRepo(ws.project);
+    const original = Buffer.from([0, 1, 2, 3, 255, 254, 10, 13, 0, 128, 200, 7]);
+    fs.writeFileSync(path.join(ws.project, "binary.bin"), original);
+    git(ws.project, ["add", "."]);
+    git(ws.project, ["commit", "-qm", "binary"]);
+    fs.rmSync(path.join(ws.project, "binary.bin"));
+    const j = parseJson(runPacked(ws, ["--json", ws.project]).stdout);
+    assert.equal(j.files[0].status, "Full");
+    const out = path.join(ws.base, "binary-out");
+    const r = runPacked(ws, ["restore", "--out", out]);
+    assert.equal(r.status, 0, r.stderr);
+    const restored = fs.readFileSync(path.join(out, "binary.bin"));
+    assert.deepEqual(restored, original);
+    assert.equal(sha256(restored), sha256(original));
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test("A recovered file named RECOVERY.md gets the manifest a free name", () => {
+  const ws = makeWorkspace();
+  try {
+    const abs = path.join(ws.project, "RECOVERY.md");
+    claudeWriteLog(ws, [toolUse("w1", "Write", { file_path: abs, content: "recovered file\n" }, 0, ws.project)]);
+    const out = path.join(ws.base, "manifest-out");
+    const r = runPacked(ws, ["restore", "--out", out]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(fs.readFileSync(path.join(out, "RECOVERY.md"), "utf8"), "recovered file\n");
+    assert.match(r.stdout, /Recovery notes: .*RECOVERY\.unclobber\.md/);
+    assert.match(fs.readFileSync(path.join(out, "RECOVERY.unclobber.md"), "utf8"), /RECOVERY\.md \| Full/);
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test("Git copies are restored as stored, without autocrlf conversion", () => {
+  const ws = makeWorkspace();
+  try {
+    initGitRepo(ws.project);
+    git(ws.project, ["config", "core.autocrlf", "true"]);
+    writeFiles(ws.project, { "crlf.txt": "a\nb\n" });
+    git(ws.project, ["add", "."]);
+    git(ws.project, ["commit", "-qm", "one"]);
+    fs.rmSync(path.join(ws.project, "crlf.txt"));
+    git(ws.project, ["checkout", "--", "crlf.txt"]);
+    assert.equal(fs.readFileSync(path.join(ws.project, "crlf.txt"), "utf8"), "a\r\nb\r\n", "worktree is converted");
+    fs.rmSync(path.join(ws.project, "crlf.txt"));
+    const out = path.join(ws.base, "autocrlf-out");
+    assert.equal(runPacked(ws, ["restore", "--out", out]).status, 0);
+    assert.equal(fs.readFileSync(path.join(out, "crlf.txt"), "utf8"), "a\nb\n", "stored blob bytes are restored");
+  } finally {
+    cleanup(ws);
+  }
+});
+
+// ---- Quick start commands --------------------------------------------------
+
+test("Quick start: every CLI form shown in README, --help, SKILL.md and the site runs", () => {
+  const ws = makeWorkspace();
+  try {
+    const auth = path.join(ws.project, "src/auth.ts");
+    const db = path.join(ws.project, "src/db.ts");
+    const notes = path.join(ws.project, "src/notes.ts");
+    claudeWriteLog(ws, [
+      toolUse("w1", "Write", { file_path: auth, content: "auth v1\n" }, 0, ws.project),
+      toolResult("w1", "ok", 1, ws.project),
+      toolUse("w2", "Write", { file_path: db, content: "db v1\n" }, 2, ws.project),
+      toolResult("w2", "ok", 3, ws.project),
+      toolUse("r1", "Read", { file_path: notes }, 4, ws.project),
+      toolResult("r1", "1\tnotes fragment\n", 5, ws.project),
+    ]);
+    const help = runPacked(ws, ["--help"]);
+    assert.equal(help.status, 0);
+    for (const form of ["unclobber [dir]", "unclobber show <path>", "unclobber restore [path...]", "--out <new-dir>", "--include-partial", "--since", "--session", "--json", "-h, --help", "-v, --version"]) {
+      assert.ok(help.stdout.includes(form), `--help must document ${form}`);
+    }
+    assert.equal(runPacked(ws, ["-h"]).status, 0);
+    assert.equal(runPacked(ws, ["-v"]).status, 0);
+    assert.match(runPacked(ws, ["--version"]).stdout, /^unclobber \d+\.\d+\.\d+$/m);
+
+    const bare = runPacked(ws, [], { cwd: ws.project }); // README: npx unclobber
+    assert.equal(bare.status, 1);
+    assert.match(bare.stdout, /3 files lost\. 2 recoverable, 1 partial, 0 gone\./);
+    const withDir = runPacked(ws, [ws.project]); // README: npx unclobber [dir]
+    assert.equal(withDir.status, 1);
+
+    const json = runPacked(ws, ["--json"]); // README/--help/SKILL: npx unclobber --json
+    assert.equal(json.status, 1);
+    assert.equal(parseJson(json.stdout).counts.lost, 3);
+    const since = runPacked(ws, ["--json", "--since", iso(-1)]);
+    assert.equal(since.status, 1, "a past --since keeps every event");
+    const session = runPacked(ws, ["--json", "--session", "sess-1"]);
+    assert.equal(session.status, 1);
+
+    const show = runPacked(ws, ["show", "src/auth.ts"]); // README/SKILL/site
+    assert.equal(show.status, 0);
+    assert.match(show.stdout, /src\/auth\.ts — Full/);
+
+    const restore = runPacked(ws, ["restore"]); // README/SKILL/site
+    assert.equal(restore.status, 1, "the Partial file is reported, not silently dropped");
+    assert.match(restore.stdout, /NOT RESTORED src\/notes\.ts: partial \(use --include-partial\)/);
+    const side = sideFolder(ws);
+    assert.equal(fs.existsSync(path.join(side, "src/auth.ts")), true);
+    assert.equal(fs.existsSync(path.join(side, "src/notes.ts")), false);
+
+    const partialOut = path.join(ws.base, "partial-out");
+    const partial = runPacked(ws, ["restore", "--include-partial", "--out", partialOut]); // README: --include-partial / --out
+    assert.equal(partial.status, 0);
+    assert.equal(fs.existsSync(path.join(partialOut, "src/notes.ts.partial")), true);
+
+    const relOut = runPacked(ws, ["restore", "--out", "../recovered"]); // site: restore --out ../recovered
+    assert.equal(relOut.status, 1);
+    assert.equal(fs.existsSync(path.join(ws.base, "recovered", "src/auth.ts")), true);
+
+    const diff = spawnSync("diff", ["-r", ws.project, side], { encoding: "utf8" });
+    assert.notEqual(diff.status, 2, "diff -r (README/site) must run"); // 0 = same, 1 = differences
   } finally {
     cleanup(ws);
   }

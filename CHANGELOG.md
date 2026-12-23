@@ -3,9 +3,17 @@
 Notable changes, in the style of [Keep a Changelog](https://keepachangelog.com/) and
 [Semantic Versioning](https://semver.org/).
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-23
 
-Not yet published to npm.
+### Fixed
+- Recovery fixes from the first audit: restores stay inside the side folder and never
+  abort on one unreadable file, every skipped file is reported, git copies are kept
+  byte-exact (including binary blobs and no end-of-line conversion), failed tool calls
+  are honoured, Codex output is unwrapped, shell changes and renames are tracked,
+  paths dropped by a `git reset` are recovered from the reflog, and a file whose later
+  change was not captured is labelled Partial instead of Full.
+- Git evidence is isolated from the scanned repository, and labels, ordering and
+  reset recovery follow the documented rules.
 
 ### Added
 
