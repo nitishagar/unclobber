@@ -421,6 +421,7 @@ export function fileToJson(f, targetRoot) {
           timestamp: f.cause.timestamp ?? null,
           file: f.cause.file || null,
           line: f.cause.line ?? null,
+          failed: f.cause.failed === true,
         }
       : null,
     evidence: serializeEvidence(eventsTimelineFor(f), targetRoot),
@@ -451,6 +452,7 @@ export function resultToJson(result) {
           time: result.topCause.timestamp ? formatLocalTime(result.topCause.timestamp) : null,
           file: result.topCause.file || null,
           line: result.topCause.line ?? null,
+          failed: result.topCause.failed === true,
           undated: !!result.topCause.undated,
         }
       : null,

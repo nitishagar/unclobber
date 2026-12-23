@@ -120,7 +120,6 @@ function destinationParts(f) {
 // a file that another entry needs as a directory (either way round), and the
 // manifest name. The first entry in report order wins; the loser is skipped.
 function findCollision(relOut, plannedFiles, plannedDirs) {
-  if (relOut === MANIFEST_NAME || relOut.startsWith(`${MANIFEST_NAME}/`)) return MANIFEST_NAME;
   if (plannedFiles.has(relOut)) return relOut;
   if (plannedDirs.has(relOut)) return plannedDirs.get(relOut);
   const parts = relOut.split("/");
@@ -135,6 +134,17 @@ function recordPlanned(relOut, plannedFiles, plannedDirs) {
   plannedFiles.add(relOut);
   const parts = relOut.split("/");
   for (let i = 1; i < parts.length; i++) plannedDirs.set(parts.slice(0, i).join("/"), relOut);
+}
+
+// The manifest must never collide with a recovered file (or a directory one
+// needs): keep RECOVERY.md when it is free, otherwise take the next free name.
+function chooseManifestName(plannedFiles, plannedDirs) {
+  const taken = (name) => plannedFiles.has(name) || plannedDirs.has(name);
+  if (!taken(MANIFEST_NAME)) return MANIFEST_NAME;
+  const base = "RECOVERY.unclobber";
+  let name = `${base}.md`;
+  for (let i = 2; taken(name); i++) name = `${base}-${i}.md`;
+  return name;
 }
 
 export function restoreFromResult(result, {
@@ -208,6 +218,7 @@ export function restoreFromResult(result, {
     outDir = path.resolve(path.dirname(targetRoot), `${path.basename(targetRoot)}.unclobber-${makeTimestamp(now)}`);
   }
   const realRoot = result.realRoot || realpathOrNull(targetRoot);
+  const manifestName = chooseManifestName(plannedFiles, plannedDirs);
   assertOutsideProject(futureRealPath(outDir), { targetRoot, realRoot, outDir });
   if (fs.existsSync(outDir) || lstatExists(outDir)) {
     throw new Error(`refusing to overwrite existing output directory: ${outDir} (choose a new --out path or omit --out)`);
@@ -233,30 +244,38 @@ export function restoreFromResult(result, {
 
   const manifestRows = [];
   for (const { f, relOut, dirParts, fileName } of planned) {
-    const dir = ensureSubdir(outDir, dirParts);
-    const dest = path.join(dir, fileName);
-    if (!isInside(outDir, dest)) throw new Error("path escapes recovery directory");
-    const expectedHash = sha256(f.content);
-    writeExclusive(dest, f.content);
-    const actualHash = sha256(fs.readFileSync(dest));
-    if (actualHash !== expectedHash) throw new Error(`checksum mismatch after writing ${f.path}`);
-    const sourceEvent = f.reconstruct?.fullInfo || f.events?.filter((e) => e.kind === "full").at(-1);
-    const source = sourceEvent?.source || (f.status === "Partial" ? "fragment" : "unknown");
-    restored.push({
-      path: f.path,
-      outPath: relOut,
-      status: f.status,
-      source,
-      sha256: expectedHash,
-      bytes: contentBytes(f.content),
-      timestamp: f.lastTimestamp ?? null,
-    });
-    const time = f.lastTimestamp ? formatLocalTime(f.lastTimestamp) : "unknown";
-    manifestRows.push(
-      `| ${escapeControl(relOut).replace(/\|/g, "\\|")} | ${f.status} | ${escapeControl(source)} | ${escapeControl(time)} | \`${expectedHash}\` |`,
-    );
+    try {
+      const dir = ensureSubdir(outDir, dirParts);
+      const dest = path.join(dir, fileName);
+      if (!isInside(outDir, dest)) throw new Error("path escapes recovery directory");
+      const expectedHash = sha256(f.content);
+      writeExclusive(dest, f.content);
+      const actualHash = sha256(fs.readFileSync(dest));
+      if (actualHash !== expectedHash) throw new Error(`checksum mismatch after writing ${f.path}`);
+      const sourceEvent = f.reconstruct?.fullInfo || f.events?.filter((e) => e.kind === "full").at(-1);
+      const source = sourceEvent?.source || (f.status === "Partial" ? "fragment" : "unknown");
+      restored.push({
+        path: f.path,
+        outPath: relOut,
+        status: f.status,
+        source,
+        sha256: expectedHash,
+        bytes: contentBytes(f.content),
+        timestamp: f.lastTimestamp ?? null,
+      });
+      const time = f.lastTimestamp ? formatLocalTime(f.lastTimestamp) : "unknown";
+      manifestRows.push(
+        `| ${escapeControl(relOut).replace(/\|/g, "\\|")} | ${f.status} | ${escapeControl(source)} | ${escapeControl(time)} | \`${expectedHash}\` |`,
+      );
+    } catch (err) {
+      try {
+        fs.rmSync(path.join(outDir, ...dirParts, fileName), { force: true });
+      } catch {}
+      skipped.push({ path: f.path, reason: `write failed: ${err.code || err.message}` });
+    }
   }
 
+  const manifestPath = path.join(outDir, manifestName);
   const recoveryMd = [
     "# unclobber recovery",
     "",
@@ -273,10 +292,11 @@ export function restoreFromResult(result, {
     "```",
     "",
   ].join("\n");
-  writeExclusive(path.join(outDir, MANIFEST_NAME), recoveryMd);
+  writeExclusive(manifestPath, recoveryMd);
 
   return {
     outDir,
+    manifestPath,
     root: targetRoot,
     restored,
     skipped,
@@ -288,7 +308,7 @@ export function formatRestore(result) {
   const lines = [];
   if (!result.outDir) {
     lines.push("Nothing to restore. No files were changed.");
-    for (const s of result.skipped) lines.push(`SKIPPED ${escapeControl(s.path)}: ${s.reason}`);
+    for (const s of result.skipped) lines.push(`SKIPPED ${escapeControl(s.path)}: ${escapeControl(s.reason)}`);
     return lines.join("\n") + "\n";
   }
   const total = result.restored.length + result.skipped.length;
@@ -300,10 +320,10 @@ export function formatRestore(result) {
   for (const r of result.restored) {
     lines.push(`  ${r.status.padEnd(7)} ${escapeControl(r.outPath)}   sha256 ${r.sha256.slice(0, 12)}  ${escapeControl(r.source)}`);
   }
-  for (const s of result.skipped) lines.push(`  NOT RESTORED ${escapeControl(s.path)}: ${s.reason}`);
+  for (const s of result.skipped) lines.push(`  NOT RESTORED ${escapeControl(s.path)}: ${escapeControl(s.reason)}`);
   if (result.root && result.root !== result.outDir) {
     lines.push(`Compare before copying anything back: diff -r ${escapeControl(shellQuote(result.root))} ${escapeControl(shellQuote(result.outDir))}`);
   }
-  lines.push(`Recovery notes: ${escapeControl(path.join(result.outDir, MANIFEST_NAME))}`);
+  lines.push(`Recovery notes: ${escapeControl(result.manifestPath || path.join(result.outDir, MANIFEST_NAME))}`);
   return lines.join("\n") + "\n";
 }

@@ -151,6 +151,7 @@ export async function main(argv = process.argv.slice(2)) {
             version: VERSION,
             root: result.root,
             outDir: restored.outDir,
+            manifestPath: restored.manifestPath,
             restored: restored.restored,
             skipped: restored.skipped,
             exitCode: restored.exitCode,

@@ -7,6 +7,9 @@ import {
   at,
   cleanup,
   claudeWriteLog,
+  git,
+  initGitRepo,
+  iso,
   makeWorkspace,
   parseJson,
   ROOT,
@@ -85,7 +88,7 @@ test("restore: a .partial destination collision skips one file and writes the ma
   }
 });
 
-test("restore: a lost file named RECOVERY.md does not replace the manifest", () => {
+test("restore: a lost file named RECOVERY.md is restored and the manifest gets a free name", () => {
   const ws = makeWorkspace();
   try {
     const rm = path.join(ws.project, "RECOVERY.md");
@@ -96,9 +99,11 @@ test("restore: a lost file named RECOVERY.md does not replace the manifest", () 
     ]);
     const out = path.join(ws.base, "out");
     const r = runCli(ws, ["restore", "--out", out]);
-    assert.equal(r.status, 1, r.stdout + r.stderr);
-    assert.match(r.stdout, /NOT RESTORED RECOVERY\.md/);
-    assert.match(fs.readFileSync(path.join(out, "RECOVERY.md"), "utf8"), /^# unclobber recovery/);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.equal(fs.readFileSync(path.join(out, "RECOVERY.md"), "utf8"), "user's own RECOVERY.md\n");
+    const manifestPath = path.join(out, "RECOVERY.unclobber.md");
+    assert.match(fs.readFileSync(manifestPath, "utf8"), /^# unclobber recovery/);
+    assert.ok(r.stdout.includes(`Recovery notes: ${manifestPath}`), r.stdout);
     assert.equal(fs.readFileSync(path.join(out, "src", "ok.ts"), "utf8"), "ok\n");
   } finally {
     cleanup(ws);
@@ -370,7 +375,7 @@ test("report: unnamed git objects are shown even when nothing is lost", () => {
   assert.match(text, /Unnamed git objects: 1 \(not counted\)/);
 });
 
-test("restore: the manifest name is reserved as a directory prefix too", () => {
+test("restore: a lost path under RECOVERY.md/ is restored and the manifest gets a free name", () => {
   const ws = makeWorkspace();
   try {
     const nested = path.join(ws.project, "RECOVERY.md", "inner.txt");
@@ -381,27 +386,152 @@ test("restore: the manifest name is reserved as a directory prefix too", () => {
     ]);
     const out = path.join(ws.base, "out");
     const r = runCli(ws, ["restore", "--out", out]);
-    assert.equal(r.status, 1, r.stdout + r.stderr);
-    assert.match(r.stdout, /NOT RESTORED RECOVERY\.md\/inner\.txt/);
-    assert.match(fs.readFileSync(path.join(out, "RECOVERY.md"), "utf8"), /^# unclobber recovery/);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.equal(fs.readFileSync(path.join(out, "RECOVERY.md", "inner.txt"), "utf8"), "nested\n");
+    const manifestPath = path.join(out, "RECOVERY.unclobber.md");
+    assert.match(fs.readFileSync(manifestPath, "utf8"), /^# unclobber recovery/);
+    assert.ok(r.stdout.includes(`Recovery notes: ${manifestPath}`), r.stdout);
     assert.equal(fs.readFileSync(path.join(out, "src", "ok.ts"), "utf8"), "ok\n");
   } finally {
     cleanup(ws);
   }
 });
 
-test("restore: when every selected file collides the manifest is still written", () => {
+test("restore: a file that cannot be planned is skipped and the manifest is still written", () => {
   const ws = makeWorkspace();
   try {
-    const rm = path.join(ws.project, "RECOVERY.md");
-    claudeWriteLog(ws, [toolUse("w1", "Write", { file_path: rm, content: "user\n" }, 0, ws.project)]);
+    const out = path.join(ws.base, "out");
+    const result = {
+      root: ws.project,
+      realRoot: ws.project,
+      counts: { lost: 1, full: 1, partial: 0, gone: 0 },
+      topCause: null,
+      warnings: [],
+      unnamedGitObjects: [],
+      files: [
+        {
+          path: "../escape.txt",
+          absPath: path.join(ws.base, "escape.txt"),
+          status: "Full",
+          lostKind: "missing",
+          description: "synthetic",
+          content: "x\n",
+          contentHash: sha256("x\n"),
+          bytes: 2,
+          lastTimestamp: at(1),
+          cause: null,
+          events: [],
+          reconstruct: null,
+        },
+      ],
+    };
+    const res = restoreFromResult(result, { out, now: at(2) });
+    assert.equal(res.exitCode, 1);
+    assert.equal(res.restored.length, 0);
+    assert.match(res.skipped[0].reason, /refusing unsafe path/);
+    assert.match(fs.readFileSync(path.join(out, "RECOVERY.md"), "utf8"), /^# unclobber recovery/);
+  } finally {
+    cleanup(ws);
+  }
+});
+
+// ---- Integration after merging main (logs + core) ---------------------------
+
+test("restore: a deleted binary file restores byte-exact and verifies", () => {
+  const ws = makeWorkspace();
+  try {
+    initGitRepo(ws.project);
+    const bytes = Buffer.from([0x00, 0x01, 0xff, 0xfe, 0x80, 0x0a, 0x7f]);
+    const rel = "assets/logo.bin";
+    const abs = path.join(ws.project, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, bytes);
+    git(ws.project, ["add", "."]);
+    git(ws.project, ["commit", "-q", "-m", "binary"]);
+    fs.unlinkSync(abs);
+
+    const scan = runCli(ws, ["--json", ws.project]);
+    assert.equal(scan.status, 0, scan.stderr);
+    const found = parseJson(scan.stdout).files.find((f) => f.path === rel);
+    assert.ok(found, "binary file was not reported");
+    assert.equal(found.status, "Full");
+
+    const out = path.join(ws.base, "out");
+    const r = runCli(ws, ["restore", "--out", out]);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.deepEqual(fs.readFileSync(path.join(out, rel)), bytes);
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test("restore: a file that fails to write is skipped and the manifest is still written", () => {
+  const ws = makeWorkspace();
+  try {
+    const longName = "a".repeat(250);
+    const long = path.join(ws.project, "src", longName);
+    const ok = path.join(ws.project, "src", "ok.ts");
+    claudeWriteLog(ws, [
+      toolUse("r1", "Read", { file_path: long }, 0, ws.project),
+      toolResult("r1", numberedRead(), 1, ws.project),
+      toolUse("w1", "Write", { file_path: ok, content: "ok\n" }, 2, ws.project),
+    ]);
+    const out = path.join(ws.base, "out");
+    const r = runCli(ws, ["restore", "--include-partial", "--out", out]);
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stdout, /NOT RESTORED .*: write failed/);
+    assert.equal(fs.readFileSync(path.join(out, "src", "ok.ts"), "utf8"), "ok\n");
+    assert.match(fs.readFileSync(path.join(out, "RECOVERY.md"), "utf8"), /^# unclobber recovery/);
+    assert.deepEqual(fs.readdirSync(path.join(out, "src")), ["ok.ts"]);
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test("report: a failed command is shown as an error and JSON carries failed", () => {
+  const ws = makeWorkspace();
+  try {
+    const lost = path.join(ws.project, "src", "lost.ts");
+    claudeWriteLog(ws, [
+      toolUse("w1", "Write", { file_path: lost, content: "x\n" }, 0, ws.project),
+      toolUse("b1", "Bash", { command: "rm -rf src/lost.ts" }, 1, ws.project),
+      {
+        type: "user",
+        timestamp: iso(2),
+        cwd: ws.project,
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "b1", content: "Permission denied", is_error: true }],
+        },
+      },
+    ]);
+    const human = runCli(ws, [ws.project]);
+    assert.equal(human.status, 0, human.stdout + human.stderr);
+    assert.match(human.stdout, /command reported an error/);
+
+    const json = parseJson(runCli(ws, ["--json", ws.project]).stdout);
+    const f = json.files.find((x) => x.path === "src/lost.ts");
+    assert.ok(f, "lost file missing from JSON");
+    assert.equal(f.cause.failed, true);
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test("restore: control characters are escaped in skip reasons", () => {
+  const ws = makeWorkspace();
+  try {
+    const base = path.join(ws.project, "src", "a\u001b[31m");
+    claudeWriteLog(ws, [
+      toolUse("w1", "Write", { file_path: base, content: "file\n" }, 0, ws.project),
+      toolUse("w2", "Write", { file_path: path.join(base, "inner.ts"), content: "inner\n" }, 1, ws.project),
+    ]);
     const out = path.join(ws.base, "out");
     const r = runCli(ws, ["restore", "--out", out]);
     assert.equal(r.status, 1, r.stdout + r.stderr);
-    assert.match(r.stdout, /Restored 0 of 1 lost files/);
-    const manifest = fs.readFileSync(path.join(out, "RECOVERY.md"), "utf8");
-    assert.match(manifest, /^# unclobber recovery/);
-    assert.deepEqual(manifest.split("\n").filter((l) => l.startsWith("| ")), ["| File | Label | Source | Time | SHA-256 |"]);
+    assert.match(r.stdout, /destination collision/);
+    assert.ok(!r.stdout.includes("\u001b"), "raw ESC in a skip reason");
+    assert.match(r.stdout, /\\x1b/);
   } finally {
     cleanup(ws);
   }

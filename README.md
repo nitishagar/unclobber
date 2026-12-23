@@ -60,11 +60,13 @@ Global flags: `--since <ISO time|2h|30m>`, `--session <id>`, `--json`, `-h`, `-v
 
 Exit codes: `0` nothing lost or everything lost is Full · `1` some file is Partial
 or Gone, or a restore left one behind · `2` scan/restore/usage error. Restore reports
-every skipped Gone/Partial file rather than silently dropping it.
+every skipped file (Gone, Partial without the flag, a destination collision or a
+failed write) rather than silently dropping it.
 
 Restoring writes only inside its new output directory (mode `0700`, files `0600`),
 re-reads every file to verify its SHA-256, and writes `RECOVERY.md` with the source,
-time and hash of each copy. `--out` is refused if it exists or is inside the project.
+time and hash of each copy (if a recovered file is itself named `RECOVERY.md`, the
+manifest gets the next free name and the CLI prints it). `--out` is refused if it exists or is inside the project.
 There is no `--in-place` and no automatic copy-back; you compare the side folder and
 copy what you choose:
 
@@ -98,9 +100,9 @@ hashes and sizes.
 - **FULL** — complete content (Write, snapshot, editor history, git object) with no
   failed later edit. It is the last known content, not a guarantee of the final
   unsaved keystrokes.
-- **PARTIAL** — fragments such as `Read` output, a shell `cat`/`sed` fragment, or a
-  later patch that no longer matched exactly. Restore only with `--include-partial`
-  and check `.partial` before using it.
+- **PARTIAL** — fragments such as `Read` output, a shell `cat`/`sed` fragment, a
+  later patch that no longer matched exactly, or a later change that was not captured.
+  Restore only with `--include-partial` and check `.partial` before using it.
 - **GONE** — the path is known to have existed (for example from `ls` output) but no
   content survives with the available evidence.
 
@@ -109,6 +111,9 @@ a destructive event (whole-file `Write`, `rm`, `mv`, `git clean/reset/checkout/r
 `>` truncation, etc.) replaced content that is still on disk. Intentional changes can
 look like accidents too, so `unclobber` shows the cause and the old content is only
 written to the side folder; the working file is left alone.
+
+A rename is not a loss: `mv` reports the destination with the source's content, and
+the source is not listed when the destination exists or is itself reported.
 
 ## Safety invariants (tested)
 

@@ -167,7 +167,7 @@
           <article class="label-card partial">
             <span class="badge badge-partial">PARTIAL</span>
             <h3>A fragment or patched base</h3>
-            <p>Read output, a shell <code>cat</code>/<code>sed</code> snippet, or a later patch that no longer matched. Written as <code>.partial</code> and only with <code>--include-partial</code>.</p>
+            <p>Read output, a shell <code>cat</code>/<code>sed</code> snippet, a later patch that no longer matched, or a later uncaptured change. Written as <code>.partial</code> and only with <code>--include-partial</code>.</p>
           </article>
           <article class="label-card gone">
             <span class="badge badge-gone">GONE</span>
@@ -175,7 +175,7 @@
             <p>The file shows up in <code>ls</code> or a listing, but no copy survives in the available sources. Nothing is guessed or invented.</p>
           </article>
         </div>
-        <p class="fine-print">Intentional changes can look like accidents too. unclobber shows the evidence and writes old copies only to the side folder; your working file is left alone.</p>
+        <p class="fine-print">Intentional changes can look like accidents too. unclobber shows the evidence and writes old copies only to the side folder; your working file is left alone. A rename is not a loss: <code>mv</code> reports the destination with the source's content, and the source is not listed when the destination exists or is itself reported.</p>
       </div>
     </section>
 
