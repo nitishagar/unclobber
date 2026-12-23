@@ -7,7 +7,7 @@ import { scanEditor } from "./sources/editor.js";
 import { scanGit } from "./sources/git.js";
 import { scanShellHistory } from "./sources/shell.js";
 import { parseCauses, causeMatchesTarget } from "./causes.js";
-import { eventBefore, reconstructPath, sortEvents } from "./reconstruct.js";
+import { eventBefore, expandRenames, filterRenamedSources, reconstructPath, sortEvents } from "./reconstruct.js";
 import { displayCommand, escapeControl, isInside, relPath, sha256, formatLocalTime, timeAgo } from "./util.js";
 
 export const SOURCE_LABELS = {
@@ -54,6 +54,108 @@ function isIgnoredPath(abs, targetRoot) {
   return false;
 }
 
+// A cause that a tool reported as failed never outranks a successful one.
+export function compareCausePriority(a, b) {
+  const fa = a?.failed ? 1 : 0;
+  const fb = b?.failed ? 1 : 0;
+  if (fa !== fb) return fa - fb;
+  const ta = Number.isFinite(a?.timestamp) ? a.timestamp : -Infinity;
+  const tb = Number.isFinite(b?.timestamp) ? b.timestamp : -Infinity;
+  if (ta !== tb) return tb - ta;
+  return (b?.seq ?? 0) - (a?.seq ?? 0);
+}
+
+export function selectTopCause(lost) {
+  const counts = new Map();
+  for (const f of lost || []) {
+    const c = f.cause;
+    if (!c || c.failed) continue;
+    const rec = counts.get(c) || { cause: c, count: 0 };
+    rec.count++;
+    counts.set(c, rec);
+  }
+  return [...counts.values()].sort((a, b) => b.count - a.count || compareCausePriority(a.cause, b.cause))[0]?.cause || null;
+}
+
+export function markMovedTo(causes, records) {
+  for (const c of causes || []) {
+    for (const t of c.targets || []) {
+      for (const r of records || []) {
+        if (t.path === r.src) t.movedTo = r.dest;
+      }
+    }
+  }
+}
+
+export function buildCauses(rawEvents, { targetRoot, home = os.homedir() } = {}) {
+  const causes = [];
+  for (const ev of rawEvents || []) {
+    if (ev.kind === "bash" && ev.command) {
+      const withDisplay = { ...ev, commandDisplay: displayCommand(ev.command) };
+      for (const c of parseCauses(withDisplay, { home })) {
+        causes.push({ ...c, failed: !!ev.failed, seq: ev.seq });
+      }
+    } else if (ev.kind === "delete" && ev.path) {
+      const rel = relPath(targetRoot, ev.path);
+      const commandDisplay = displayCommand(ev.command || `delete ${rel}`);
+      causes.push({
+        type: "bash",
+        source: ev.source,
+        sourceLabel: sourceLabel(ev.source),
+        session: ev.session ?? null,
+        timestamp: ev.timestamp ?? null,
+        file: ev.file ?? null,
+        line: ev.line ?? null,
+        cwd: ev.cwd ?? targetRoot,
+        command: ev.command || `delete ${rel}`,
+        commandDisplay,
+        targets: [{ path: ev.path, mode: "delete", recursive: false }],
+        failed: !!ev.failed,
+        seq: ev.seq,
+      });
+    }
+  }
+  for (const ev of rawEvents || []) {
+    if (ev.kind === "full" && ev.canOverwrite && ev.path) {
+      const rel = relPath(targetRoot, ev.path);
+      causes.push({
+        type: "write",
+        path: ev.path,
+        pathRelative: rel,
+        source: ev.source,
+        sourceLabel: sourceLabel(ev.source),
+        session: ev.session ?? null,
+        timestamp: ev.timestamp ?? null,
+        file: ev.file ?? null,
+        line: ev.line ?? null,
+        cwd: ev.cwd ?? targetRoot,
+        command: `write ${rel}`,
+        commandDisplay: `Write ${rel}`,
+        targets: [{ path: ev.path, mode: "overwrite", recursive: false }],
+        failed: !!ev.failed,
+        seq: ev.seq,
+      });
+    }
+  }
+  return causes;
+}
+
+export function groupEventsByPath(rawEvents, targetRoot) {
+  const byPath = new Map();
+  for (const ev of rawEvents || []) {
+    if (!ev.path) continue;
+    if (isIgnoredPath(ev.path, targetRoot)) continue;
+    if (!["full", "patch", "fragment", "seen", "delete", "changed"].includes(ev.kind)) continue;
+    let arr = byPath.get(ev.path);
+    if (!arr) {
+      arr = [];
+      byPath.set(ev.path, arr);
+    }
+    arr.push(ev);
+  }
+  return byPath;
+}
+
 export function scanProject({
   root = process.cwd(),
   since = null,
@@ -89,6 +191,11 @@ export function scanProject({
         if (!c) continue;
         ev.path = c;
       }
+      if (ev.fromPath) {
+        const c = canonical(ev.fromPath);
+        if (!c) continue;
+        ev.fromPath = c;
+      }
       if (since != null && ev.timestamp != null && ev.timestamp < since) continue;
       out.push(ev);
     }
@@ -114,68 +221,13 @@ export function scanProject({
 
   const warnings = [...claude.warnings, ...codex.warnings, ...editor.warnings, ...git.warnings, ...shell.warnings];
 
-  const causes = [];
-  for (const ev of rawEvents) {
-    if (ev.kind === "bash" && ev.command) {
-      const withDisplay = { ...ev, commandDisplay: displayCommand(ev.command) };
-      for (const c of parseCauses(withDisplay, { home })) {
-        causes.push({ ...c, seq: ev.seq });
-      }
-    } else if (ev.kind === "delete" && ev.path) {
-      const rel = relPath(targetRoot, ev.path);
-      const commandDisplay = displayCommand(ev.command || `delete ${rel}`);
-      causes.push({
-        type: "bash",
-        source: ev.source,
-        sourceLabel: sourceLabel(ev.source),
-        session: ev.session ?? null,
-        timestamp: ev.timestamp ?? null,
-        file: ev.file ?? null,
-        line: ev.line ?? null,
-        cwd: ev.cwd ?? targetRoot,
-        command: ev.command || `delete ${rel}`,
-        commandDisplay,
-        targets: [{ path: ev.path, mode: "delete", recursive: false }],
-        seq: ev.seq,
-      });
-    }
-  }
-  for (const ev of rawEvents) {
-    if (ev.kind === "full" && ev.canOverwrite && ev.path) {
-      const rel = relPath(targetRoot, ev.path);
-      causes.push({
-        type: "write",
-        path: ev.path,
-        pathRelative: rel,
-        source: ev.source,
-        sourceLabel: sourceLabel(ev.source),
-        session: ev.session ?? null,
-        timestamp: ev.timestamp ?? null,
-        file: ev.file ?? null,
-        line: ev.line ?? null,
-        cwd: ev.cwd ?? targetRoot,
-        command: `write ${rel}`,
-        commandDisplay: `Write ${rel}`,
-        targets: [{ path: ev.path, mode: "overwrite", recursive: false }],
-        seq: ev.seq,
-      });
-    }
-  }
+  const causes = buildCauses(rawEvents, { targetRoot, home });
+  const byPath = groupEventsByPath(rawEvents, targetRoot);
 
-  const byPath = new Map();
-  for (const ev of rawEvents) {
-    if (!ev.path) continue;
-    if (isIgnoredPath(ev.path, targetRoot)) continue;
-    if (!["full", "patch", "fragment", "seen", "delete"].includes(ev.kind)) continue;
-    let arr = byPath.get(ev.path);
-    if (!arr) {
-      arr = [];
-      byPath.set(ev.path, arr);
-    }
-    arr.push(ev);
-  }
+  const renameRecords = expandRenames(byPath, rawEvents.filter((e) => e.kind === "rename"));
+  markMovedTo(causes, renameRecords);
 
-  const lost = [];
+  let lost = [];
   for (const [abs, events] of byPath) {
     const rel = relPath(targetRoot, abs);
     let diskExists = false;
@@ -198,12 +250,12 @@ export function scanProject({
       const timedCauses = causes
         .filter((c) => c.timestamp != null && causeMatchesTarget(c, abs, { modes: ["delete", "both"] }))
         .filter((c) => !lastContentTime || c.timestamp >= lastContentTime)
-        .sort((a, b) => b.timestamp - a.timestamp || (b.seq ?? 0) - (a.seq ?? 0));
+        .sort(compareCausePriority);
       const untimedCauses = causes
         .filter((c) => c.timestamp == null && c.source === "shell-history" && causeMatchesTarget(c, abs, { modes: ["delete", "both"] }))
-        .sort((a, b) => (b.seq ?? 0) - (a.seq ?? 0));
+        .sort((a, b) => (a.failed ? 1 : 0) - (b.failed ? 1 : 0) || (b.seq ?? 0) - (a.seq ?? 0));
       const cause = timedCauses[0] || untimedCauses[0] || null;
-      const strongEvidence = orderedEvents.some((e) => ["full", "patch", "fragment", "seen"].includes(e.kind) && !AUX_GIT_SOURCES.has(e.source));
+      const strongEvidence = orderedEvents.some((e) => ["full", "patch", "fragment", "seen", "changed"].includes(e.kind) && !AUX_GIT_SOURCES.has(e.source));
       if (!strongEvidence && !cause) continue;
       lost.push({
         path: rel,
@@ -263,7 +315,9 @@ export function scanProject({
         overwriteCauses.push({ timestamp: c.timestamp, seq: c.seq ?? 0, cause: c, pre });
       }
     }
-    overwriteCauses.sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0) || (b.seq ?? 0) - (a.seq ?? 0));
+    overwriteCauses.sort(
+      (a, b) => (a.cause.failed ? 1 : 0) - (b.cause.failed ? 1 : 0) || (b.timestamp ?? 0) - (a.timestamp ?? 0) || (b.seq ?? 0) - (a.seq ?? 0),
+    );
     const chosen = overwriteCauses[0];
     if (chosen) {
       const pre = chosen.pre;
@@ -284,6 +338,7 @@ export function scanProject({
     }
   }
 
+  lost = filterRenamedSources(lost, renameRecords, (p) => fs.existsSync(p));
   const statusOrder = { Full: 0, Partial: 1, Gone: 2 };
   lost.sort((a, b) => statusOrder[a.status] - statusOrder[b.status] || a.path.localeCompare(b.path));
   const counts = {
@@ -294,18 +349,7 @@ export function scanProject({
   };
 
   // Top cause: the cause that appears on the most lost files, tie-break latest/seq.
-  const causeCounts = new Map();
-  for (const f of lost) {
-    if (!f.cause) continue;
-    const key = f.cause;
-    const rec = causeCounts.get(key) || { cause: key, count: 0 };
-    rec.count++;
-    causeCounts.set(key, rec);
-  }
-  const topCause =
-    [...causeCounts.values()].sort(
-      (a, b) => b.count - a.count || (b.cause.timestamp ?? 0) - (a.cause.timestamp ?? 0) || (b.cause.seq ?? 0) - (a.cause.seq ?? 0),
-    )[0]?.cause || null;
+  const topCause = selectTopCause(lost);
   const onlyUndated = topCause && topCause.timestamp == null;
 
   return {
@@ -344,8 +388,8 @@ export function serializeEvidence(events, targetRoot) {
       file: ev.file || null,
       line: ev.line ?? null,
       session: ev.session ?? null,
-      sha256: typeof ev.content === "string" ? sha256(ev.content) : null,
-      bytes: typeof ev.content === "string" ? Buffer.byteLength(ev.content, "utf8") : null,
+      sha256: ev.content != null ? sha256(ev.content) : null,
+      bytes: ev.content != null ? Buffer.byteLength(ev.content, "utf8") : null,
     };
     if (ev.command) item.command = displayCommand(ev.command);
     if (ev.backupFile) item.backupFile = ev.backupFile;
