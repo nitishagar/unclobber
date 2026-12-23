@@ -1,12 +1,17 @@
 import fs from "node:fs";
 import path from "node:path";
+import { isUtf8 } from "node:buffer";
 import { spawnSync } from "node:child_process";
 import { isInside } from "../util.js";
 
-function git(cwd, args, { maxBuffer = 64 * 1024 * 1024, timeout = 30_000 } = {}) {
-  return spawnSync("git", ["-C", cwd, ...args], {
-    encoding: "utf8",
-    env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
+export const MAX_CONTENT_BYTES = 256 * 1024 * 1024;
+const MAX_WORKTREE_CONTENT_BYTES = 64 * 1024 * 1024;
+const BLOB_CACHE_BYTES = 64 * 1024 * 1024;
+
+function git(cwd, args, { maxBuffer = MAX_CONTENT_BYTES + 1024 * 1024, timeout = 30_000, encoding = "utf8" } = {}) {
+  return spawnSync("git", ["-C", cwd, "-c", "core.fsmonitor=false", ...args], {
+    encoding,
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1" },
     maxBuffer,
     timeout,
   });
@@ -39,30 +44,17 @@ function parseLsFilesStageZ(out) {
   return entries;
 }
 
-function objectMtime(repoRoot, sha) {
-  try {
-    const loose = path.join(repoRoot, ".git", "objects", sha.slice(0, 2), sha.slice(2));
-    if (fs.existsSync(loose)) return fs.statSync(loose).mtimeMs;
-    const gitDir = path.join(repoRoot, ".git");
-    if (fs.statSync(gitDir).isFile()) return null;
-    const packDir = path.join(gitDir, "objects", "pack");
-    if (fs.existsSync(packDir)) {
-      const packs = fs.readdirSync(packDir).filter((f) => f.endsWith(".pack")).map((f) => fs.statSync(path.join(packDir, f)).mtimeMs);
-      if (packs.length) return Math.max(...packs);
-    }
-  } catch {}
-  return null;
-}
-
 export function scanGit({ targetRoot, realRoot, knownPaths = new Set(), home = process.env.HOME || "" } = {}) {
   const events = [];
   const warnings = [];
   const roots = [...new Set([targetRoot, realRoot].filter(Boolean))];
   const probe = git(targetRoot, ["rev-parse", "--is-inside-work-tree"]);
   if (probe.status !== 0 || String(probe.stdout).trim() !== "true") {
+    const bare = git(targetRoot, ["rev-parse", "--is-bare-repository"]);
+    const isBare = bare.status === 0 && String(bare.stdout).trim() === "true";
     return {
       events,
-      status: { name: "Git", scanned: false, detail: "not a git repository", files: 0 },
+      status: { name: "Git", scanned: false, detail: isBare ? "bare repository (no working tree)" : "not a git repository", files: 0 },
       warnings: [],
       unnamedGitObjects: [],
     };
@@ -70,12 +62,25 @@ export function scanGit({ targetRoot, realRoot, knownPaths = new Set(), home = p
   const topRes = git(targetRoot, ["rev-parse", "--show-toplevel"]);
   const repoRoot = path.resolve(String(topRes.stdout || "").trim() || targetRoot);
   const blobCache = new Map();
+  let blobCacheBytes = 0;
+  let unreadableBlobs = 0;
   const readBlob = (sha) => {
     if (blobCache.has(sha)) return blobCache.get(sha);
-    const r = git(repoRoot, ["cat-file", "blob", sha]);
-    const value = r.status === 0 ? r.stdout : null;
-    blobCache.set(sha, value);
-    return value;
+    const r = git(repoRoot, ["cat-file", "blob", sha], { encoding: "buffer" });
+    let value = null;
+    if (r.status === 0 && Buffer.isBuffer(r.stdout)) {
+      const buf = r.stdout;
+      value = isUtf8(buf) ? buf.toString("utf8") : buf;
+      if (blobCacheBytes + buf.length <= BLOB_CACHE_BYTES) {
+        blobCache.set(sha, value);
+        blobCacheBytes += buf.length;
+        return value;
+      }
+      return value;
+    }
+    unreadableBlobs++;
+    blobCache.set(sha, null);
+    return null;
   };
   const relToTarget = (repoRel) => {
     const abs = path.join(repoRoot, repoRel.split("/").join(path.sep));
@@ -118,23 +123,21 @@ export function scanGit({ targetRoot, realRoot, knownPaths = new Set(), home = p
     }
   };
   let scannedFiles = 0;
+  let skippedWorktreeFiles = 0;
 
   // HEAD and index.
+  let headTimestamp = null;
   const headCheck = git(repoRoot, ["rev-parse", "--verify", "HEAD"]);
   if (headCheck.status === 0) {
     const ct = Number(String(git(repoRoot, ["show", "-s", "--format=%ct", "HEAD"]).stdout || "").trim()) * 1000;
-    addTreeEvents("HEAD", { source: "git-head", label: "git HEAD", timestamp: Number.isFinite(ct) && ct > 0 ? ct : null, ref: "HEAD", includeExistingKnown: true });
+    headTimestamp = Number.isFinite(ct) && ct > 0 ? ct : null;
+    addTreeEvents("HEAD", { source: "git-head", label: "git HEAD", timestamp: headTimestamp, ref: "HEAD", includeExistingKnown: true });
   }
   const indexRes = git(repoRoot, ["ls-files", "--stage", "-z"]);
   if (indexRes.status === 0) {
-    let indexMtime = null;
-    try {
-      const gitDir = path.join(repoRoot, ".git");
-      const idx = fs.statSync(gitDir).isFile() ? path.join(repoRoot, ".git") : path.join(gitDir, "index");
-      indexMtime = fs.existsSync(idx) && fs.statSync(idx).isFile() ? fs.statSync(idx).mtimeMs : null;
-    } catch {}
     for (const ent of parseLsFilesStageZ(indexRes.stdout)) {
       if (ent.stage !== "0") continue;
+      if (ent.mode === "160000") continue;
       const mapped = relToTarget(ent.rel);
       if (!mapped) continue;
       const exists = fs.existsSync(mapped.abs);
@@ -144,7 +147,7 @@ export function scanGit({ targetRoot, realRoot, knownPaths = new Set(), home = p
       events.push({
         source: "git-index",
         session: null,
-        timestamp: indexMtime,
+        timestamp: headTimestamp,
         file: null,
         line: null,
         cwd: repoRoot,
@@ -196,8 +199,7 @@ export function scanGit({ targetRoot, realRoot, knownPaths = new Set(), home = p
         for (const ent of parseLsTreeZ(r.stdout)) {
           const mapped = relToTarget(ent.rel);
           if (!mapped) continue;
-          const exists = fs.existsSync(mapped.abs);
-          if (exists && !knownPaths.has(mapped.abs) && source !== "git-stash") continue;
+          if (source !== "git-stash" && !knownPaths.has(mapped.abs)) continue;
           const content = readBlob(ent.sha);
           if (content == null) continue;
           events.push({
@@ -222,6 +224,77 @@ export function scanGit({ targetRoot, realRoot, knownPaths = new Set(), home = p
     }
   }
 
+  // A path dropped by a `reset:` reflog entry whose pre-reset commit is unreachable: this is
+  // the only reflog history we report by name (an intentional deletion is not a reset).
+  const resetLog = git(repoRoot, ["reflog", "show", "--all", "--date=unix", "--format=%H%x00%gD%x00%gs"]);
+  if (resetLog.status === 0) {
+    const groups = new Map();
+    for (const line of String(resetLog.stdout).split("\n")) {
+      if (!line) continue;
+      const [sha, selector, subject] = line.split("\0");
+      const m = /^(.*)@\{(\d+)\}$/.exec(selector || "");
+      if (!m || !sha) continue;
+      const ref = m[1];
+      const time = Number(m[2]) * 1000;
+      if (!groups.has(ref)) groups.set(ref, []);
+      groups.get(ref).push({ sha, time, subject: subject || "" });
+    }
+    const handledResets = new Set();
+    for (const entries of groups.values()) {
+      for (let i = 0; i < entries.length; i++) {
+        const cur = entries[i];
+        if (!/^reset:/.test(cur.subject)) continue;
+        const prev = entries[i + 1];
+        if (!prev || prev.sha === cur.sha) continue;
+        const key = `${prev.sha}|${cur.sha}|${cur.time}`;
+        if (handledResets.has(key)) continue;
+        handledResets.add(key);
+        const reachable = git(repoRoot, ["for-each-ref", "--contains", prev.sha, "--format=%(refname)"]);
+        if (reachable.status !== 0 || String(reachable.stdout).trim()) continue;
+        const oldTree = git(repoRoot, ["ls-tree", "-r", "-z", prev.sha]);
+        if (oldTree.status !== 0) continue;
+        const newTree = git(repoRoot, ["ls-tree", "-r", "-z", cur.sha]);
+        const newPaths = new Set(newTree.status === 0 ? parseLsTreeZ(newTree.stdout).map((e) => e.rel) : []);
+        for (const ent of parseLsTreeZ(oldTree.stdout)) {
+          if (newPaths.has(ent.rel)) continue;
+          const mapped = relToTarget(ent.rel);
+          if (!mapped || fs.existsSync(mapped.abs)) continue;
+          const content = readBlob(ent.sha);
+          if (content == null) continue;
+          const command = `git reset: ${cur.subject.replace(/^reset:\s*/, "")}`;
+          events.push({
+            source: "git-reflog",
+            session: null,
+            timestamp: cur.time,
+            file: null,
+            line: null,
+            cwd: repoRoot,
+            path: mapped.abs,
+            kind: "full",
+            subkind: "git",
+            content,
+            label: "git reflog reset",
+            description: "git reflog reset",
+            gitRef: cur.sha,
+            gitObject: ent.sha,
+          });
+          events.push({
+            source: "git-reflog",
+            session: null,
+            timestamp: cur.time,
+            file: null,
+            line: null,
+            cwd: repoRoot,
+            path: mapped.abs,
+            kind: "delete",
+            description: "git reset",
+            command,
+          });
+        }
+      }
+    }
+  }
+
   // Unreachable objects, trees map blobs to paths; leftovers are "unnamed".
   const unreachable = new Map();
   const fsck = git(repoRoot, ["fsck", "--unreachable", "--no-reflogs", "--no-progress"]);
@@ -236,7 +309,7 @@ export function scanGit({ targetRoot, realRoot, knownPaths = new Set(), home = p
     if (type !== "tree" && type !== "commit") continue;
     const r = git(repoRoot, ["ls-tree", "-r", "-z", sha]);
     if (r.status !== 0) continue;
-    const ts = type === "commit" ? Number(String(git(repoRoot, ["show", "-s", "--format=%ct", sha]).stdout || "").trim()) * 1000 : objectMtime(repoRoot, sha);
+    const ts = type === "commit" ? Number(String(git(repoRoot, ["show", "-s", "--format=%ct", sha]).stdout || "").trim()) * 1000 : null;
     for (const ent of parseLsTreeZ(r.stdout)) {
       const mapped = relToTarget(ent.rel);
       if (!mapped) continue;
@@ -248,7 +321,7 @@ export function scanGit({ targetRoot, realRoot, knownPaths = new Set(), home = p
       events.push({
         source: "git-unreachable",
         session: null,
-        timestamp: Number.isFinite(ts) && ts > 0 ? ts : objectMtime(repoRoot, ent.sha),
+        timestamp: type === "commit" && Number.isFinite(ts) && ts > 0 ? ts : null,
         file: null,
         line: null,
         cwd: repoRoot,
@@ -265,17 +338,20 @@ export function scanGit({ targetRoot, realRoot, knownPaths = new Set(), home = p
   }
   const unnamedGitObjects = [];
   for (const [sha, type] of unreachable.entries()) {
-    if (type !== "blob" || mappedUnreachableBlobs.has(sha)) {
+    if (type === "blob" && !mappedUnreachableBlobs.has(sha)) {
       unnamedGitObjects.push({ sha, type });
     }
   }
 
   // Sibling worktrees: read copies for paths missing in the target.
   const wtRes = git(targetRoot, ["worktree", "list", "--porcelain"]);
-  if (wtRes.status === 0 && (fs.existsSync(targetRoot) || true)) {
+  if (wtRes.status === 0) {
     const wtPaths = [];
-    for (const line of String(wtRes.stdout).split("\n")) {
-      if (line.startsWith("worktree ")) wtPaths.push(line.slice("worktree ".length).trim());
+    for (const block of String(wtRes.stdout).split(/\n\s*\n/)) {
+      const lines = block.split("\n").map((l) => l.trim()).filter(Boolean);
+      if (!lines.length || lines.includes("bare")) continue;
+      const head = lines.find((l) => l.startsWith("worktree "));
+      if (head) wtPaths.push(head.slice("worktree ".length).trim());
     }
     const skipDirs = new Set([".git", "node_modules", "dist", "build", "target", "vendor", ".next", ".nuxt", ".venv", "venv", "__pycache__", ".wrangler"]);
     for (const wt of wtPaths) {
@@ -304,12 +380,16 @@ export function scanGit({ targetRoot, realRoot, knownPaths = new Set(), home = p
             if (fs.existsSync(targetAbs)) continue;
             try {
               const st = fs.statSync(full);
-              if (st.size > 5 * 1024 * 1024) continue;
-              const content = fs.readFileSync(full, "utf8");
+              if (st.size > MAX_WORKTREE_CONTENT_BYTES) {
+                skippedWorktreeFiles++;
+                continue;
+              }
+              const buf = fs.readFileSync(full);
+              const content = isUtf8(buf) ? buf.toString("utf8") : buf;
               events.push({
                 source: "git-worktree",
                 session: null,
-                timestamp: st.mtimeMs,
+                timestamp: null,
                 file: null,
                 line: null,
                 cwd: wt,
@@ -328,6 +408,13 @@ export function scanGit({ targetRoot, realRoot, knownPaths = new Set(), home = p
       };
       walk(mappedRoot);
     }
+  }
+
+  if (unreadableBlobs) {
+    warnings.push(`Git (${unreadableBlobs} blob${unreadableBlobs === 1 ? "" : "s"} could not be read: too large, missing, or filtered)`);
+  }
+  if (skippedWorktreeFiles) {
+    warnings.push(`Git worktree (${skippedWorktreeFiles} file${skippedWorktreeFiles === 1 ? "" : "s"} over the size limit not copied)`);
   }
 
   return {
