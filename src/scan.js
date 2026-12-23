@@ -30,7 +30,7 @@ export function sourceLabel(source) {
   return SOURCE_LABELS[source] || source || "unknown";
 }
 
-const AUX_GIT_SOURCES = new Set(["git-reflog", "git-unreachable"]);
+const AUX_GIT_SOURCES = new Set(["git-reflog", "git-unreachable", "git-worktree"]);
 function isGitSource(source) {
   return String(source || "").startsWith("git-");
 }
@@ -45,6 +45,19 @@ function canonicalizer(targetRoot, realRoot) {
     }
     return null;
   };
+}
+
+// A delete cause is explicit only when it names a path strictly inside the project
+// (never the scanned root itself), so a project-wide "." cannot prove a specific loss.
+function isExplicitDeleteCause(cause, absPath, targetRoot) {
+  if (!cause || cause.failed) return false;
+  const root = path.resolve(targetRoot);
+  return (cause.targets || []).some((t) => {
+    if (t.mode !== "delete" && t.mode !== "both") return false;
+    const tp = path.resolve(t.path);
+    if (tp === root || !isInside(root, tp)) return false;
+    return causeMatchesTarget({ ...cause, targets: [t] }, absPath, { modes: ["delete", "both"] });
+  });
 }
 
 function isIgnoredPath(abs, targetRoot) {
@@ -256,8 +269,14 @@ export function scanProject({
         .filter((c) => c.timestamp == null && c.source === "shell-history" && causeMatchesTarget(c, abs, { modes: ["delete", "both"] }))
         .sort((a, b) => (a.failed ? 1 : 0) - (b.failed ? 1 : 0) || (b.seq ?? 0) - (a.seq ?? 0));
       const cause = timedCauses[0] || untimedCauses[0] || null;
-      const strongEvidence = orderedEvents.some((e) => ["full", "patch", "fragment", "seen", "changed"].includes(e.kind) && !AUX_GIT_SOURCES.has(e.source));
-      if (!strongEvidence && !cause) continue;
+      const contentEvidence = orderedEvents.some((e) => ["full", "patch", "fragment", "seen"].includes(e.kind) && !AUX_GIT_SOURCES.has(e.source));
+      const changedEvents = orderedEvents.filter((e) => e.kind === "changed");
+      const lastChangedTime = changedEvents.reduce((m, e) => (Number.isFinite(e.timestamp) && e.timestamp > m ? e.timestamp : m), 0) || null;
+      // The delete must come from a LATER command than the last change.
+      const explicitDelete =
+        isExplicitDeleteCause(cause, abs, targetRoot) &&
+        (!changedEvents.length || (lastChangedTime != null && cause.timestamp != null && cause.timestamp > lastChangedTime));
+      if (!contentEvidence && !explicitDelete) continue;
       lost.push({
         path: rel,
         absPath: abs,
