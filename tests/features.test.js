@@ -194,7 +194,7 @@ test("What it reads: Git (HEAD, index, reflog reset, stash, worktree)", () => {
 
     const wt = path.join(ws.base, "sibling-worktree");
     git(ws.project, ["worktree", "add", "-q", wt, "-b", "wt-branch"]);
-    writeFiles(wt, { "worktree-copy.txt": "from worktree\n" });
+    writeFiles(wt, { "worktree-copy.txt": "from worktree\n", "worktree-only.txt": "no evidence in the project\n" });
 
     const j = parseJson(runPacked(ws, ["--json", ws.project]).stdout);
     const byPath = Object.fromEntries(j.files.map((f) => [f.path, f]));
@@ -206,6 +206,7 @@ test("What it reads: Git (HEAD, index, reflog reset, stash, worktree)", () => {
     assert.ok(sources("stashed.txt").includes("git-stash"), "stash");
     assert.equal(byPath["worktree-copy.txt"].status, "Full");
     assert.ok(sources("worktree-copy.txt").includes("git-worktree"), "worktree");
+    assert.equal(byPath["worktree-only.txt"], undefined, "a sibling copy alone is not evidence the path existed here");
   } finally {
     cleanup(ws);
   }

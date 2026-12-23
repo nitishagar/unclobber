@@ -165,7 +165,8 @@ test("changelog: 0.1.0 is dated and no doc claims an npm release", () => {
   assert.match(ch, /2026-12-23/);
   assert.doesNotMatch(ch, /Unreleased/i);
   assert.doesNotMatch(ch, /not yet published/i);
-  assert.match(ch, /### Fixed/);
+  assert.match(ch, /First release/);
+  assert.match(ch, /Honest limits/);
   const owned = ["CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "CODE_OF_CONDUCT.md"];
   for (const rel of owned) {
     assert.doesNotMatch(read(rel), /is available on npm|has been published to npm|npm install -g unclobber/i, rel);

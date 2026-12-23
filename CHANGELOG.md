@@ -5,26 +5,18 @@ Notable changes, in the style of [Keep a Changelog](https://keepachangelog.com/)
 
 ## [0.1.0] - 2026-12-23
 
-### Fixed
-- Recovery fixes from the first audit: restores stay inside the side folder and never
-  abort on one unreadable file, every skipped file is reported, git copies are kept
-  byte-exact (including binary blobs and no end-of-line conversion), failed tool calls
-  are honoured, Codex output is unwrapped, shell changes and renames are tracked,
-  paths dropped by a `git reset` are recovered from the reflog, and a file whose later
-  change was not captured is labelled Partial instead of Full.
-- Git evidence is isolated from the scanned repository, and labels, ordering and
-  reset recovery follow the documented rules.
+First release of `unclobber`, a read-only rescue command for files a coding agent
+deleted or overwrote. It scans the agent's own logs, Claude file history, git,
+editor local history and shell history, labels what survives FULL / PARTIAL /
+GONE with a likely cause, and can restore copies into a **new side folder**
+(mode 0700, files 0600) with verified SHA-256 hashes and a `RECOVERY.md` manifest.
+Commands: scan, `show <path>`, `restore [path...]` with `--out` and
+`--include-partial`; global `--since`, `--session`, `--json`; exit codes 0/1/2.
+It also installs as a Claude Code plugin and marketplace from this repository.
 
-### Added
-
-- `unclobber [dir]`: read-only scan for files a coding agent deleted or overwrote, with
-  FULL / PARTIAL / GONE labels and a likely cause.
-- Sources: Claude Code logs and file history, Codex sessions, git (HEAD, index, reflog,
-  stash, worktrees, unreachable objects), VS Code/Cursor local history, shell history
-  (possible cause only).
-- `unclobber show <path>`: versions, sources and evidence for one file.
-- `unclobber restore [path...]`: restore into a new side folder (mode 0700, files 0600),
-  verify SHA-256, and write `RECOVERY.md`. Supports `--out` and `--include-partial`.
-- Global flags `--since`, `--session`, `--json`; exit codes 0/1/2.
-- Claude Code plugin and marketplace manifests so the skill in `skills/` installs from
-  this repository.
+Honest limits: editor and server history use Linux paths in v1; FULL is the last
+known content, not a guarantee of the final unsaved keystrokes; a whole-file
+rewrite is reported as overwritten and the old copy is written only to the side
+folder; there is no in-place restore, automatic merge or LLM-guessed content, no
+disk carving, database or cloud recovery, and no macOS/Windows adapters, other
+agents, TUI, web UI or accounts yet.
