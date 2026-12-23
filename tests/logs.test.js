@@ -68,19 +68,29 @@ test("P1 Claude: a denied Edit is not applied", () => {
   const ws = makeWorkspace();
   try {
     const abs = path.join(ws.project, "src/app.ts");
+    const echoed = path.join(ws.project, "src/echo.ts");
     writeFiles(ws.project, { "src/app.ts": "ORIGINAL\n" });
     claudeWriteLog(ws, [
       toolUse("w1", "Write", { file_path: abs, content: "ORIGINAL\n" }, 0, ws.project),
       claudeResult("w1", "File created successfully", 1),
       toolUse("e1", "Edit", { file_path: abs, old_string: "ORIGINAL", new_string: "DENIED-EDIT" }, 10, ws.project),
       claudeResult("e1", "The user doesn't want to take this action", 11, { isError: true }),
+      toolUse("w2", "Write", { file_path: echoed, content: "x\n" }, 20, ws.project),
+      claudeResult("w2", "File created successfully", 21),
+      toolUse("e2", "Edit", { file_path: echoed, old_string: "x", new_string: "throw 'Permission denied: not allowed'" }, 30, ws.project),
+      claudeResult("e2", "The file has been updated. Here is the result of running `cat -n`:\n 1\tthrow 'Permission denied: not allowed'\n", 31),
     ]);
     fs.rmSync(abs, { force: true });
+    fs.rmSync(echoed, { force: true });
     const scan = runCli(ws, ["--json", ws.project]);
     const j = parseJson(scan.stdout);
-    assert.equal(j.counts.lost, 1);
-    assert.equal(j.files[0].status, "Full");
-    assert.equal(j.files[0].sha256, sha256("ORIGINAL\n"));
+    assert.equal(j.counts.lost, 2);
+    const a = j.files.find((f) => f.path === "src/app.ts");
+    const b = j.files.find((f) => f.path === "src/echo.ts");
+    assert.equal(a.status, "Full");
+    assert.equal(a.sha256, sha256("ORIGINAL\n"));
+    assert.equal(b.status, "Full");
+    assert.equal(b.sha256, sha256("throw 'Permission denied: not allowed'\n"), "a successful edit that echoes error words is applied");
   } finally {
     cleanup(ws);
   }
@@ -166,6 +176,34 @@ test("P1 Codex: a failed exec output invents no paths", () => {
     ]);
     const j = parseJson(runCli(ws, ["--json", ws.project]).stdout);
     assert.equal(j.counts.lost, 0);
+
+    const wrap = {
+      json: (out, code) => JSON.stringify({ output: out, metadata: { exit_code: code, duration_seconds: 0 } }),
+      text: (out, code) => `Exit code: ${code}\nWall time: 0 seconds\nOutput:\n${out}`,
+      exec: (out, code) => `Chunk ID: ab12\nWall time: 0.05 seconds\nProcess exited with code ${code}\nOriginal token count: 7\nOutput:\n${out}`,
+    };
+    const cases = [
+      { name: "failed ls", cmd: "ls src", out: "ls: cannot access 'src': No such file or directory\n", code: 2, check: (events) => assert.equal(events.filter((e) => e.kind === "seen").length, 0) },
+      { name: "ok ls", cmd: "ls src", out: "ghost.ts\n", code: 0, check: (events, w) => assert.ok(events.some((e) => e.kind === "seen" && e.path === path.join(w.project, "src/ghost.ts"))) },
+      { name: "failed cat", cmd: "cat src/readme.txt", out: "cat: src/readme.txt: No such file or directory\n", code: 1, check: (events) => assert.equal(events.filter((e) => e.kind === "fragment").length, 0) },
+      { name: "ok cat", cmd: "cat src/readme.txt", out: "hello\n", code: 0, check: (events) => { const f = events.find((e) => e.kind === "fragment"); assert.ok(f); assert.equal(f.content, "hello"); } },
+    ];
+    for (const fmt of Object.keys(wrap)) {
+      for (const c of cases) {
+        const w = makeWorkspace();
+        try {
+          writeCodexLog(w, [
+            codexMeta(w, 0, "codex-wrap"),
+            { timestamp: iso(2), type: "response_item", payload: { type: "function_call", name: "shell", call_id: "c1", arguments: JSON.stringify({ command: ["bash", "-lc", c.cmd] }) } },
+            { timestamp: iso(3), type: "response_item", payload: { type: "function_call_output", call_id: "c1", output: wrap[fmt](c.out, c.code) } },
+          ]);
+          const { events } = scanCodexFixture(w);
+          c.check(events, w);
+        } finally {
+          cleanup(w);
+        }
+      }
+    }
   } finally {
     cleanup(ws);
   }
@@ -373,6 +411,12 @@ test("P2 causes: mv source target carries movedTo", () => {
     const c2 = parseCauses({ command: "mv a.txt b.txt", cwd: ws.project, timestamp: 1 }, { home: ws.home });
     const t2 = c2[0].targets.find((t) => t.path === src);
     assert.equal(t2.movedTo, path.join(ws.project, "b.txt"));
+    const c3 = parseCauses({ command: "mv a.txt lib/", cwd: ws.project, timestamp: 1 }, { home: ws.home });
+    const t3 = c3[0].targets.find((t) => t.path === src);
+    assert.equal(t3.movedTo, path.join(ws.project, "lib", "a.txt"), "a trailing slash means a directory even when it is gone");
+    const c4 = parseCauses({ command: "mv a.txt b.txt lib/", cwd: ws.project, timestamp: 1 }, { home: ws.home });
+    const t4 = c4[0].targets.find((t) => t.path === src);
+    assert.equal(t4.movedTo, path.join(ws.project, "lib", "a.txt"), "several sources mean a directory destination");
   } finally {
     cleanup(ws);
   }

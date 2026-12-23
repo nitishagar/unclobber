@@ -100,11 +100,13 @@ function addTarget(targets, token, cwd, mode, recursive, home) {
   return t;
 }
 
-function resolveMvDest(srcAbs, destAbs) {
+function resolveMvDest(srcAbs, destAbs, destTok, srcCount) {
+  let isDir = false;
   try {
-    if (fs.existsSync(destAbs) && fs.statSync(destAbs).isDirectory()) return path.join(destAbs, path.basename(srcAbs));
+    if (fs.existsSync(destAbs)) isDir = fs.statSync(destAbs).isDirectory();
   } catch {}
-  return destAbs;
+  if (!isDir && (String(destTok || "").endsWith("/") || srcCount > 1)) isDir = true;
+  return isDir ? path.join(destAbs, path.basename(srcAbs)) : destAbs;
 }
 
 function parseGit(tokens, startIdx, cwd, home, relativeCwdForGit) {
@@ -179,7 +181,7 @@ export function parseCauses(event, { home } = {}) {
         const destT = makeTarget(destTok, cwd, "overwrite", false, home);
         for (const a of nonFlags.slice(0, -1)) {
           const t = addTarget(targets, a, cwd, "delete", true, home);
-          if (t && destT && !t.prefix && !destT.prefix && event.failed !== true) t.movedTo = resolveMvDest(t.path, destT.path);
+          if (t && destT && !t.prefix && !destT.prefix && event.failed !== true) t.movedTo = resolveMvDest(t.path, destT.path, destTok, nonFlags.length - 1);
         }
         if (destT) targets.push(destT);
       }

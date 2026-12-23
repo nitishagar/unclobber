@@ -5,7 +5,30 @@ import zlib from "node:zlib";
 import { isUtf8 } from "node:buffer";
 import { isInside, parseJsonLine, parseTime, resolveMaybeRelative } from "../util.js";
 import { parseShellEffects } from "../causes.js";
-import { looksLikeFailure, parseReadLikeBash, parseSeenFromBash } from "./claude.js";
+import { parseReadLikeBash, parseSeenFromBash } from "./claude.js";
+
+function looksLikePatchFailure(text) {
+  return /^(?:Error:|error:|Failed to patch\b|<tool_use_error>)/.test(String(text || "").trimStart());
+}
+
+function unwrapShellOutput(output) {
+  const text = typeof output === "string" ? output : "";
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{")) {
+    const obj = parseJsonLine(trimmed);
+    if (obj && typeof obj.output === "string") {
+      const code = obj.metadata?.exit_code ?? obj.exit_code;
+      return { output: obj.output, exitCode: typeof code === "number" ? code : null };
+    }
+  }
+  const exitLine = /^Exit code:\s*(-?\d+)\s*$/m.exec(text);
+  const procLine = /^Process exited with code\s*(-?\d+)\s*$/m.exec(text);
+  const exitCode = exitLine ? Number(exitLine[1]) : procLine ? Number(procLine[1]) : null;
+  const marker = /^Output:\s*$/m.exec(text);
+  if (!marker) return { output: text, exitCode };
+  const rest = text.slice(marker.index + marker[0].length);
+  return { output: rest.replace(/^\n/, ""), exitCode };
+}
 
 function parsePatchText(text) {
   const lines = String(text || "").replace(/\r\n/g, "\n").split("\n");
@@ -296,7 +319,8 @@ export function scanCodex({ targetRoot, realRoot, home = os.homedir(), sessionFi
       const key = callId || `line-${lineNo}`;
       const info = pending.get(key);
       if (!info) return;
-      const exitCode = payload?.exit_code ?? payload?.metadata?.exit_code;
+      const unwrapped = unwrapShellOutput(output);
+      const exitCode = payload?.exit_code ?? payload?.metadata?.exit_code ?? unwrapped.exitCode;
       const failed = (typeof exitCode === "number" && exitCode !== 0) || payload?.success === false;
       if (failed && info.event) info.event.failed = true;
       if (outputsProcessed.has(key)) return;
@@ -310,9 +334,9 @@ export function scanCodex({ targetRoot, realRoot, home = os.homedir(), sessionFi
         line: info.line ?? lineNo,
         cwd: info.cwd,
       };
-      if (output) {
-        events.push(...parseSeenFromBash(info.command, output, info.cwd, roots[0], base));
-        const readEv = parseReadLikeBash(info.command, output, info.cwd, roots[0], base);
+      if (unwrapped.output) {
+        events.push(...parseSeenFromBash(info.command, unwrapped.output, info.cwd, roots[0], base));
+        const readEv = parseReadLikeBash(info.command, unwrapped.output, info.cwd, roots[0], base);
         if (readEv) events.push(readEv);
       }
       const effects = parseShellEffects(info.command, info.cwd, { home });
@@ -397,7 +421,7 @@ export function scanCodex({ targetRoot, realRoot, home = os.homedir(), sessionFi
           const out = outputText(payload);
           if (callId && patchEvents.has(callId)) {
             const exitCode = payload.exit_code ?? payload.metadata?.exit_code;
-            const failedOutput = (typeof exitCode === "number" && exitCode !== 0) || looksLikeFailure(out);
+            const failedOutput = (typeof exitCode === "number" && exitCode !== 0) || looksLikePatchFailure(out);
             if (failedOutput) for (const ev of patchEvents.get(callId)) ev.dropped = true;
           }
           processOutput(callId, out, payload, lineNo, ts);

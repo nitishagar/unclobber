@@ -60,16 +60,9 @@ function resultText(content) {
   return "";
 }
 
-function looksLikeError(text) {
-  const t = String(text || "").trim();
-  if (!t) return true;
-  return /^(?:Error|error):|No such file|ENOENT|EACCES|Permission denied|File does not exist|Tool use failed/i.test(t);
-}
-
-function looksLikeFailure(text) {
-  const t = String(text || "").trim();
-  if (!t) return false;
-  return /^(?:Error|error):|Failed to patch|No such file|ENOENT|EACCES|Permission denied|File does not exist|Tool use failed|String to replace not found|File has not been read|(?:the )?user (?:doesn't|does not) want|was denied|not allowed/i.test(t);
+function isToolFailure(block, text) {
+  if (typeof block?.is_error === "boolean") return block.is_error;
+  return /^<tool_use_error>/.test(String(text || "").trimStart());
 }
 
 function readContentFile(file) {
@@ -412,9 +405,8 @@ export function scanClaude({ targetRoot, realRoot, home = os.homedir(), sessionF
           if (!p) continue;
           pending.delete(block.tool_use_id);
           const text = resultText(block.content);
-          const isError = block.is_error === true;
           if (p.name === "Read") {
-            if (isError || (block.is_error === undefined && looksLikeError(text))) continue;
+            if (isToolFailure(block, text)) continue;
             const abs = resolveMaybeRelative(p.cwd, p.input?.file_path, home);
             if (!abs || !roots.some((r) => isInside(r, abs))) continue;
             const stripped = stripReadNumbering(text);
@@ -430,7 +422,7 @@ export function scanClaude({ targetRoot, realRoot, home = os.homedir(), sessionF
               label: "Claude Read",
             });
           } else if (p.name === "Bash") {
-            const failed = isError || (block.is_error === undefined && looksLikeFailure(text));
+            const failed = isToolFailure(block, text);
             if (failed && p.event) p.event.failed = true;
             if (failed) continue;
             const pAbsRoot = roots[0];
@@ -483,7 +475,7 @@ export function scanClaude({ targetRoot, realRoot, home = os.homedir(), sessionF
               });
             }
           } else if (p.event) {
-            const failed = isError || (block.is_error === undefined && looksLikeFailure(text));
+            const failed = isToolFailure(block, text);
             if (failed) p.event.dropped = true;
           }
         }
@@ -503,4 +495,4 @@ export function scanClaude({ targetRoot, realRoot, home = os.homedir(), sessionF
   };
 }
 
-export { stripReadNumbering, looksLikeFailure };
+export { stripReadNumbering };
