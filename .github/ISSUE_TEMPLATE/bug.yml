@@ -1,0 +1,50 @@
+name: Bug report
+description: Something in unclobber does not work as documented.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Never paste raw agent logs, session files, secrets, or private source code here.**
+        unclobber's own report shows paths, redacted commands, hashes and sizes; redact everything else.
+        For a security problem use [private vulnerability reporting](https://github.com/nitishagar/unclobber/security/advisories/new), not this form.
+  - type: input
+    id: version
+    attributes:
+      label: unclobber version
+      description: Output of `npx unclobber --version`.
+      placeholder: unclobber 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: node
+    attributes:
+      label: Node version
+      description: Output of `node --version`.
+      placeholder: v22.0.0
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: The redacted output and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: A minimal command or generated fixture. Do not attach a real home directory or raw logs.
+    validations:
+      required: true
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Before submitting
+      options:
+        - label: I removed secrets, raw agent logs and private source from this report.
+          required: true
+        - label: This is not a security vulnerability (those go through SECURITY.md).
+          required: true

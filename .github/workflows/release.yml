@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: check before publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Check and test
+        run: npm run check
+
+  publish:
+    name: publish to npm (OIDC)
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # OIDC token for npm trusted publishing; no npm token secret is used
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24 # npm >= 11.5.1 and Node >= 22.14 are required for trusted publishing
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Verify tag, version and repository
+        run: node .github/scripts/check-release.mjs
+      - name: Check whether this version is already on npm
+        id: published
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if npm view "unclobber@${version}" version >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::unclobber@${version} is already on npm; skipping publish (the first publish is done by hand)."
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            echo "unclobber@${version} is not on npm yet; publishing."
+          fi
+      - name: Publish
+        if: steps.published.outputs.published != 'true'
+        run: npm publish
