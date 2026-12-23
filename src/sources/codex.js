@@ -5,7 +5,15 @@ import zlib from "node:zlib";
 import { isUtf8 } from "node:buffer";
 import { isInside, parseJsonLine, parseTime, resolveMaybeRelative } from "../util.js";
 import { parseShellEffects } from "../causes.js";
-import { parseReadLikeBash, parseSeenFromBash } from "./claude.js";
+import { commandNeverRan, parseReadLikeBash, parseSeenFromBash } from "./claude.js";
+
+function renameOnDisk(r) {
+  try {
+    return !fs.existsSync(r.fromPath) && fs.existsSync(r.path);
+  } catch {
+    return false;
+  }
+}
 
 function looksLikePatchFailure(text) {
   return /^(?:Error:|error:|Failed to patch\b|<tool_use_error>)/.test(String(text || "").trimStart());
@@ -325,7 +333,6 @@ export function scanCodex({ targetRoot, realRoot, home = os.homedir(), sessionFi
       if (failed && info.event) info.event.failed = true;
       if (outputsProcessed.has(key)) return;
       outputsProcessed.add(key);
-      if (failed) return;
       const base = {
         source: "codex-log",
         session: sessionId,
@@ -334,11 +341,12 @@ export function scanCodex({ targetRoot, realRoot, home = os.homedir(), sessionFi
         line: info.line ?? lineNo,
         cwd: info.cwd,
       };
-      if (unwrapped.output) {
+      if (!failed && unwrapped.output) {
         events.push(...parseSeenFromBash(info.command, unwrapped.output, info.cwd, roots[0], base));
         const readEv = parseReadLikeBash(info.command, unwrapped.output, info.cwd, roots[0], base);
         if (readEv) events.push(readEv);
       }
+      if (failed && commandNeverRan(unwrapped.output)) return;
       const effects = parseShellEffects(info.command, info.cwd, { home });
       for (const c of effects.changed) {
         if (!roots.some((r) => isInside(r, c.path))) continue;
@@ -346,6 +354,7 @@ export function scanCodex({ targetRoot, realRoot, home = os.homedir(), sessionFi
       }
       for (const r of effects.renames) {
         if (!roots.some((root) => isInside(root, r.path))) continue;
+        if (failed && !renameOnDisk(r)) continue;
         events.push({ ...base, path: r.path, fromPath: r.fromPath, kind: "rename", description: r.description, seq: lineNo });
       }
     };
