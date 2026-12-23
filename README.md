@@ -44,7 +44,8 @@ In Claude Code, add the marketplace and install the plugin:
 ```
 
 If the npm package is unavailable, run it straight from GitHub:
-`npx github:nitishagar/unclobber`.
+`npx --allow-git=all github:nitishagar/unclobber` (npm refuses git packages when
+`allow-git` is `none`; older npm versions warn and ignore the flag).
 
 ## Usage
 

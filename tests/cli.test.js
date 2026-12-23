@@ -337,7 +337,7 @@ test("package: metadata and README links are npm-ready", () => {
   assert.match(readme, /npx unclobber/);
   assert.match(readme, /\/plugin marketplace add nitishagar\/unclobber/);
   assert.match(readme, /\/plugin install unclobber@unclobber/);
-  assert.match(readme, /npx github:nitishagar\/unclobber/);
+  assert.match(readme, /npx --allow-git=all github:nitishagar\/unclobber/);
   assert.match(readme, /autocrlf/);
 });
 
@@ -346,7 +346,7 @@ test("site: aria-labels sit only on elements that allow a name, and install chan
   assert.doesNotMatch(html, /<div[^>]*aria-label/);
   assert.doesNotMatch(html, /<pre(?![^>]*role=)[^>]*aria-label/);
   assert.match(html, /\/plugin marketplace add nitishagar\/unclobber/);
-  assert.match(html, /npx github:nitishagar\/unclobber/);
+  assert.match(html, /npx --allow-git=all github:nitishagar\/unclobber/);
 });
 
 test("skill: the restore example never reuses an existing --out", () => {
