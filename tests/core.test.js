@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { at, cleanup, claudeWriteLog, git, initGitRepo, makeWorkspace, parseJson, ROOT, runCli, sha256, toolResult, toolUse, writeFiles } from "./helpers.js";
+import { at, cleanup, claudeWriteLog, git, initGitRepo, iso, makeWorkspace, parseJson, ROOT, runCli, sha256, toolResult, toolUse, writeCodexLog, writeEditorHistory, writeFiles } from "./helpers.js";
 import { applyPatches, expandRenames, filterRenamedSources, reconstructPath } from "../src/reconstruct.js";
 import { buildCauses, compareCausePriority, groupEventsByPath, markMovedTo, selectTopCause } from "../src/scan.js";
 import { displayCommand, readTextFile } from "../src/util.js";
@@ -12,6 +12,14 @@ function run(cwd, args, opts = {}) {
   const r = spawnSync(args[0], args.slice(1), { cwd, encoding: "utf8", ...opts });
   if (r.status !== 0) throw new Error(`${args.join(" ")} failed: ${r.stderr}`);
   return r;
+}
+
+function claudeResult(id, content, seconds, { isError = false } = {}) {
+  return {
+    type: "user",
+    timestamp: iso(seconds),
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content, ...(isError ? { is_error: true } : {}) }] },
+  };
 }
 
 function commitAt(cwd, iso, message) {
@@ -654,6 +662,151 @@ test("Git: a configured gpg program is not executed during a scan", () => {
     const scan = runCli(ws, ["--json", ws.project]);
     assert.equal(scan.status, 0, scan.stderr);
     assert.equal(fs.existsSync(marker), false, "the configured gpg program was executed during a scan");
+  } finally {
+    cleanup(ws);
+  }
+});
+
+// ------------------------------------------------------------------ integration with real log fixtures (K1-K4)
+
+test("Integration K3: sed -i after a Write makes the result Partial", () => {
+  const ws = makeWorkspace();
+  try {
+    const abs = path.join(ws.project, "src/a.ts");
+    claudeWriteLog(ws, [
+      toolUse("w", "Write", { file_path: abs, content: "v1\n" }, 0, ws.project),
+      claudeResult("w", "ok", 1),
+      toolUse("s", "Bash", { command: "sed -i s/v1/v2/ src/a.ts" }, 10, ws.project),
+      claudeResult("s", "", 11),
+    ]);
+    const j = parseJson(runCli(ws, ["--json", ws.project]).stdout);
+    const f = j.files.find((x) => x.path === "src/a.ts");
+    assert.ok(f, JSON.stringify(j.files));
+    assert.equal(f.status, "Partial");
+    assert.match(f.description, /later change/i);
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test("Integration K3: an append redirect after a Write makes the result Partial", () => {
+  const ws = makeWorkspace();
+  try {
+    const abs = path.join(ws.project, "src/a.ts");
+    claudeWriteLog(ws, [
+      toolUse("w", "Write", { file_path: abs, content: "v1\n" }, 0, ws.project),
+      claudeResult("w", "ok", 1),
+      toolUse("s", "Bash", { command: "echo more >> src/a.ts" }, 10, ws.project),
+      claudeResult("s", "", 11),
+    ]);
+    const j = parseJson(runCli(ws, ["--json", ws.project]).stdout);
+    const f = j.files.find((x) => x.path === "src/a.ts");
+    assert.ok(f, JSON.stringify(j.files));
+    assert.equal(f.status, "Partial");
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test("Integration K4: mv does not report the source when the destination exists", () => {
+  const ws = makeWorkspace();
+  try {
+    const a = path.join(ws.project, "src/a.ts");
+    writeFiles(ws.project, { "keep": "k", "src/b.ts": "v1\n" });
+    claudeWriteLog(ws, [
+      toolUse("w", "Write", { file_path: a, content: "v1\n" }, 0, ws.project),
+      claudeResult("w", "ok", 1),
+      toolUse("s", "Bash", { command: "mv src/a.ts src/b.ts" }, 10, ws.project),
+      claudeResult("s", "", 11),
+    ]);
+    const j = parseJson(runCli(ws, ["--json", ws.project]).stdout);
+    assert.equal(j.files.some((f) => f.path === "src/a.ts"), false, JSON.stringify(j.files));
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test("Integration K4: a Codex Move destination is recovered from the source content", () => {
+  const ws = makeWorkspace();
+  try {
+    const add = ["*** Begin Patch", "*** Add File: src/a.ts", "+line1", "*** End Patch"].join("\n");
+    const move = ["*** Begin Patch", "*** Update File: src/a.ts", "*** Move to: src/b.ts", "@@", "-line1", "+line2", "*** End Patch"].join("\n");
+    writeCodexLog(ws, [
+      { timestamp: iso(0), type: "session_meta", payload: { id: "codex-move", timestamp: iso(0), cwd: ws.project } },
+      { timestamp: iso(5), type: "response_item", payload: { type: "custom_tool_call", name: "apply_patch", input: add, call_id: "p1" } },
+      { timestamp: iso(10), type: "response_item", payload: { type: "custom_tool_call", name: "apply_patch", input: move, call_id: "p2" } },
+    ]);
+    const j = parseJson(runCli(ws, ["--json", ws.project]).stdout);
+    const b = j.files.find((x) => x.path === "src/b.ts");
+    assert.ok(b, JSON.stringify(j.files));
+    assert.equal(b.status, "Full");
+    assert.equal(b.sha256, sha256("line2\n"));
+    assert.equal(j.files.some((x) => x.path === "src/a.ts"), false);
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test("Integration K2: a failed rm is kept on the file but is never the top cause", () => {
+  const ws = makeWorkspace();
+  try {
+    const abs = path.join(ws.project, "src/app.ts");
+    claudeWriteLog(ws, [
+      toolUse("w", "Write", { file_path: abs, content: "hello\n" }, 0, ws.project),
+      claudeResult("w", "ok", 1),
+      toolUse("b", "Bash", { command: "rm -rf src" }, 10, ws.project),
+      claudeResult("b", "Permission denied", 11, { isError: true }),
+    ]);
+    fs.rmSync(path.join(ws.project, "src"), { recursive: true, force: true });
+    const j = parseJson(runCli(ws, ["--json", ws.project]).stdout);
+    const f = j.files.find((x) => x.path === "src/app.ts");
+    assert.ok(f, JSON.stringify(j.files));
+    assert.match(f.cause.command, /rm -rf/);
+    assert.equal(j.topCause, null);
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test("Integration K3: NotebookEdit after editor history makes the result Partial", () => {
+  const ws = makeWorkspace();
+  try {
+    const nb = path.join(ws.project, "ok.ipynb");
+    writeEditorHistory(ws, {
+      editor: "Code",
+      resourcePath: nb,
+      entries: [{ id: "nb1", content: "{\"cells\": []}\n", timestamp: at(0) }],
+    });
+    claudeWriteLog(ws, [
+      toolUse("n1", "NotebookEdit", { notebook_path: nb, cell_id: "c1", new_source: "print(1)\n", edit_mode: "replace" }, 10, ws.project),
+      claudeResult("n1", "Cell updated", 11),
+    ]);
+    const j = parseJson(runCli(ws, ["--json", ws.project]).stdout);
+    const f = j.files.find((x) => x.path === "ok.ipynb");
+    assert.ok(f, JSON.stringify(j.files));
+    assert.equal(f.status, "Partial");
+    assert.match(f.description, /later change/i);
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test("Integration K1: binary editor history is reported with its original bytes", () => {
+  const ws = makeWorkspace();
+  try {
+    const abs = path.join(ws.project, "src/image.bin");
+    const bytes = Buffer.from([0x00, 0x01, 0x80, 0x81, 0xff, 0xfe, 0x0a]);
+    writeEditorHistory(ws, {
+      editor: "Code",
+      resourcePath: abs,
+      entries: [{ id: "bin1", content: bytes, timestamp: at(0) }],
+    });
+    const j = parseJson(runCli(ws, ["--json", ws.project]).stdout);
+    const f = j.files.find((x) => x.path === "src/image.bin");
+    assert.ok(f, JSON.stringify(j.files));
+    assert.equal(f.status, "Full");
+    assert.equal(f.sha256, sha256(bytes));
+    assert.equal(f.bytes, bytes.length);
   } finally {
     cleanup(ws);
   }
