@@ -1,0 +1,419 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { scanClaude } from "./sources/claude.js";
+import { scanCodex } from "./sources/codex.js";
+import { scanEditor } from "./sources/editor.js";
+import { scanGit } from "./sources/git.js";
+import { scanShellHistory } from "./sources/shell.js";
+import { parseCauses, causeMatchesTarget } from "./causes.js";
+import { eventBefore, reconstructPath, sortEvents } from "./reconstruct.js";
+import { displayCommand, escapeControl, isInside, relPath, sha256, formatLocalTime, timeAgo } from "./util.js";
+
+export const SOURCE_LABELS = {
+  "claude-log": "Claude Code",
+  "claude-file-history": "Claude file history",
+  "codex-log": "Codex",
+  "git-head": "git HEAD",
+  "git-index": "git index",
+  "git-reflog": "git reflog",
+  "git-stash": "git stash",
+  "git-worktree": "git worktree",
+  "git-unreachable": "git unreachable",
+  "vscode-history": "VS Code history",
+  "cursor-history": "Cursor history",
+  "shell-history": "shell history",
+};
+
+export function sourceLabel(source) {
+  return SOURCE_LABELS[source] || source || "unknown";
+}
+
+const AUX_GIT_SOURCES = new Set(["git-reflog", "git-unreachable"]);
+function isGitSource(source) {
+  return String(source || "").startsWith("git-");
+}
+
+function canonicalizer(targetRoot, realRoot) {
+  const roots = [...new Set([targetRoot, realRoot].filter(Boolean))];
+  return (abs) => {
+    if (!abs) return null;
+    const resolved = path.resolve(abs);
+    for (const r of roots) {
+      if (isInside(r, resolved)) return path.join(targetRoot, path.relative(r, resolved));
+    }
+    return null;
+  };
+}
+
+function isIgnoredPath(abs, targetRoot) {
+  const rel = path.relative(targetRoot, abs);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return true;
+  const parts = rel.split(path.sep);
+  if (parts.includes(".git")) return true;
+  return false;
+}
+
+export function scanProject({
+  root = process.cwd(),
+  since = null,
+  session = null,
+  home = os.homedir(),
+  now = Date.now(),
+} = {}) {
+  const targetRoot = path.resolve(root);
+  let st;
+  try {
+    st = fs.statSync(targetRoot);
+  } catch {
+    throw new Error(`target directory does not exist: ${targetRoot}`);
+  }
+  if (!st.isDirectory()) throw new Error(`target is not a directory: ${targetRoot}`);
+  let realRoot = targetRoot;
+  try {
+    realRoot = fs.realpathSync(targetRoot);
+  } catch {}
+  const canonical = canonicalizer(targetRoot, realRoot);
+
+  const claude = scanClaude({ targetRoot, realRoot, home, sessionFilter: session });
+  const codex = scanCodex({ targetRoot, realRoot, home, sessionFilter: session });
+  const editor = scanEditor({ targetRoot, realRoot, home });
+  const shell = scanShellHistory({ targetRoot, home });
+
+  const canonicalizeEvents = (events) => {
+    const out = [];
+    for (const e of events) {
+      const ev = { ...e };
+      if (ev.path) {
+        const c = canonical(ev.path);
+        if (!c) continue;
+        ev.path = c;
+      }
+      if (since != null && ev.timestamp != null && ev.timestamp < since) continue;
+      out.push(ev);
+    }
+    return out;
+  };
+
+  const claudeEvents = canonicalizeEvents(claude.events);
+  const codexEvents = canonicalizeEvents(codex.events);
+  const editorEvents = canonicalizeEvents(editor.events);
+  const shellEvents = canonicalizeEvents(shell.events);
+  const knownPaths = new Set();
+  for (const e of [...claudeEvents, ...codexEvents, ...editorEvents]) {
+    if (e.path) knownPaths.add(e.path);
+  }
+  const git = scanGit({ targetRoot, realRoot, knownPaths, home });
+  const gitEvents = canonicalizeEvents(git.events);
+
+  let seq = 0;
+  const rawEvents = [];
+  for (const list of [claudeEvents, codexEvents, editorEvents, gitEvents, shellEvents]) {
+    for (const e of list) rawEvents.push({ ...e, seq: seq++ });
+  }
+
+  const warnings = [...claude.warnings, ...codex.warnings, ...editor.warnings, ...git.warnings, ...shell.warnings];
+
+  const causes = [];
+  for (const ev of rawEvents) {
+    if (ev.kind === "bash" && ev.command) {
+      const withDisplay = { ...ev, commandDisplay: displayCommand(ev.command) };
+      for (const c of parseCauses(withDisplay, { home })) {
+        causes.push({ ...c, seq: ev.seq });
+      }
+    } else if (ev.kind === "delete" && ev.path) {
+      const rel = relPath(targetRoot, ev.path);
+      const commandDisplay = displayCommand(ev.command || `delete ${rel}`);
+      causes.push({
+        type: "bash",
+        source: ev.source,
+        sourceLabel: sourceLabel(ev.source),
+        session: ev.session ?? null,
+        timestamp: ev.timestamp ?? null,
+        file: ev.file ?? null,
+        line: ev.line ?? null,
+        cwd: ev.cwd ?? targetRoot,
+        command: ev.command || `delete ${rel}`,
+        commandDisplay,
+        targets: [{ path: ev.path, mode: "delete", recursive: false }],
+        seq: ev.seq,
+      });
+    }
+  }
+  for (const ev of rawEvents) {
+    if (ev.kind === "full" && ev.canOverwrite && ev.path) {
+      const rel = relPath(targetRoot, ev.path);
+      causes.push({
+        type: "write",
+        path: ev.path,
+        pathRelative: rel,
+        source: ev.source,
+        sourceLabel: sourceLabel(ev.source),
+        session: ev.session ?? null,
+        timestamp: ev.timestamp ?? null,
+        file: ev.file ?? null,
+        line: ev.line ?? null,
+        cwd: ev.cwd ?? targetRoot,
+        command: `write ${rel}`,
+        commandDisplay: `Write ${rel}`,
+        targets: [{ path: ev.path, mode: "overwrite", recursive: false }],
+        seq: ev.seq,
+      });
+    }
+  }
+
+  const byPath = new Map();
+  for (const ev of rawEvents) {
+    if (!ev.path) continue;
+    if (isIgnoredPath(ev.path, targetRoot)) continue;
+    if (!["full", "patch", "fragment", "seen", "delete"].includes(ev.kind)) continue;
+    let arr = byPath.get(ev.path);
+    if (!arr) {
+      arr = [];
+      byPath.set(ev.path, arr);
+    }
+    arr.push(ev);
+  }
+
+  const lost = [];
+  for (const [abs, events] of byPath) {
+    const rel = relPath(targetRoot, abs);
+    let diskExists = false;
+    let diskIsFile = false;
+    let diskContent = null;
+    try {
+      const lst = fs.statSync(abs);
+      diskExists = true;
+      diskIsFile = lst.isFile();
+      if (diskIsFile) diskContent = fs.readFileSync(abs);
+    } catch {}
+    if (diskExists && !diskIsFile) continue;
+
+    const orderedEvents = sortEvents(events);
+    const contentEvents = orderedEvents.filter((e) => ["full", "patch", "fragment", "seen"].includes(e.kind));
+    const lastContentTime = contentEvents.reduce((m, e) => (Number.isFinite(e.timestamp) && e.timestamp > m ? e.timestamp : m), 0) || null;
+
+    if (!diskExists) {
+      const res = reconstructPath(orderedEvents);
+      const timedCauses = causes
+        .filter((c) => c.timestamp != null && causeMatchesTarget(c, abs, { modes: ["delete", "both"] }))
+        .filter((c) => !lastContentTime || c.timestamp >= lastContentTime)
+        .sort((a, b) => b.timestamp - a.timestamp || (b.seq ?? 0) - (a.seq ?? 0));
+      const untimedCauses = causes
+        .filter((c) => c.timestamp == null && c.source === "shell-history" && causeMatchesTarget(c, abs, { modes: ["delete", "both"] }))
+        .sort((a, b) => (b.seq ?? 0) - (a.seq ?? 0));
+      const cause = timedCauses[0] || untimedCauses[0] || null;
+      const strongEvidence = orderedEvents.some((e) => ["full", "patch", "fragment", "seen"].includes(e.kind) && !AUX_GIT_SOURCES.has(e.source));
+      if (!strongEvidence && !cause) continue;
+      lost.push({
+        path: rel,
+        absPath: abs,
+        status: res.label,
+        lostKind: "missing",
+        description: res.description,
+        content: res.content,
+        contentHash: res.content != null ? sha256(res.content) : null,
+        bytes: res.content != null ? Buffer.byteLength(res.content, "utf8") : 0,
+        lastTimestamp: res.lastTime,
+        cause,
+        events: orderedEvents,
+        reconstruct: res,
+      });
+      continue;
+    }
+
+    // File still exists: check whether a destructive event replaced earlier content.
+    if (diskContent == null) continue;
+    const diskHash = sha256(diskContent);
+    const overwriteCauses = [];
+    for (const ev of orderedEvents) {
+      if (!(ev.kind === "full" && ev.canOverwrite && ev.path)) continue;
+      const before = orderedEvents.filter((e) => eventBefore(e, ev) && !isGitSource(e.source));
+      const pre = reconstructPath(before);
+      if (pre.content != null && sha256(pre.content) !== diskHash) {
+        overwriteCauses.push({
+          timestamp: ev.timestamp ?? null,
+          seq: ev.seq,
+          cause: {
+            type: "write",
+            path: abs,
+            pathRelative: rel,
+            source: ev.source,
+            sourceLabel: sourceLabel(ev.source),
+            session: ev.session ?? null,
+            timestamp: ev.timestamp ?? null,
+            file: ev.file ?? null,
+            line: ev.line ?? null,
+            cwd: ev.cwd ?? targetRoot,
+            command: `write ${rel}`,
+            commandDisplay: `Write ${rel}`,
+            targets: [{ path: abs, mode: "overwrite", recursive: false }],
+            seq: ev.seq,
+          },
+          pre,
+        });
+      }
+    }
+    for (const c of causes) {
+      if (c.timestamp == null) continue;
+      if (!causeMatchesTarget(c, abs, { modes: ["overwrite", "both"] })) continue;
+      const before = orderedEvents.filter((e) => eventBefore(e, c) && !isGitSource(e.source));
+      const pre = reconstructPath(before);
+      if (pre.content != null && sha256(pre.content) !== diskHash) {
+        overwriteCauses.push({ timestamp: c.timestamp, seq: c.seq ?? 0, cause: c, pre });
+      }
+    }
+    overwriteCauses.sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0) || (b.seq ?? 0) - (a.seq ?? 0));
+    const chosen = overwriteCauses[0];
+    if (chosen) {
+      const pre = chosen.pre;
+      lost.push({
+        path: rel,
+        absPath: abs,
+        status: pre.label,
+        lostKind: "overwritten",
+        description: pre.description,
+        content: pre.content,
+        contentHash: pre.content != null ? sha256(pre.content) : null,
+        bytes: pre.content != null ? Buffer.byteLength(pre.content, "utf8") : 0,
+        lastTimestamp: pre.lastTime,
+        cause: chosen.cause,
+        events: orderedEvents,
+        reconstruct: pre,
+      });
+    }
+  }
+
+  const statusOrder = { Full: 0, Partial: 1, Gone: 2 };
+  lost.sort((a, b) => statusOrder[a.status] - statusOrder[b.status] || a.path.localeCompare(b.path));
+  const counts = {
+    lost: lost.length,
+    full: lost.filter((f) => f.status === "Full").length,
+    partial: lost.filter((f) => f.status === "Partial").length,
+    gone: lost.filter((f) => f.status === "Gone").length,
+  };
+
+  // Top cause: the cause that appears on the most lost files, tie-break latest/seq.
+  const causeCounts = new Map();
+  for (const f of lost) {
+    if (!f.cause) continue;
+    const key = f.cause;
+    const rec = causeCounts.get(key) || { cause: key, count: 0 };
+    rec.count++;
+    causeCounts.set(key, rec);
+  }
+  const topCause =
+    [...causeCounts.values()].sort(
+      (a, b) => b.count - a.count || (b.cause.timestamp ?? 0) - (a.cause.timestamp ?? 0) || (b.cause.seq ?? 0) - (a.cause.seq ?? 0),
+    )[0]?.cause || null;
+  const onlyUndated = topCause && topCause.timestamp == null;
+
+  return {
+    root: targetRoot,
+    realRoot,
+    generatedAt: now,
+    since,
+    session,
+    counts,
+    full: counts.full,
+    partial: counts.partial,
+    gone: counts.gone,
+    files: lost,
+    topCause: topCause ? { ...topCause, undated: !!onlyUndated } : null,
+    causes,
+    warnings,
+    sources: [claude.status, codex.status, editor.status, git.status, shell.status],
+    unnamedGitObjects: git.unnamedGitObjects || [],
+  };
+}
+
+export function exitCodeForScan(result) {
+  if (result.counts.lost === 0) return 0;
+  return result.counts.full === result.counts.lost ? 0 : 1;
+}
+
+export function serializeEvidence(events, targetRoot) {
+  const out = [];
+  for (const ev of events) {
+    const item = {
+      source: ev.source,
+      sourceLabel: sourceLabel(ev.source),
+      kind: ev.kind,
+      subkind: ev.subkind || null,
+      timestamp: ev.timestamp ?? null,
+      file: ev.file || null,
+      line: ev.line ?? null,
+      session: ev.session ?? null,
+      sha256: typeof ev.content === "string" ? sha256(ev.content) : null,
+      bytes: typeof ev.content === "string" ? Buffer.byteLength(ev.content, "utf8") : null,
+    };
+    if (ev.command) item.command = displayCommand(ev.command);
+    if (ev.backupFile) item.backupFile = ev.backupFile;
+    if (ev.gitRef) item.gitRef = ev.gitRef;
+    if (ev.gitObject) item.gitObject = ev.gitObject;
+    out.push(item);
+  }
+  return out;
+}
+
+export function fileToJson(f, targetRoot) {
+  return {
+    path: f.path,
+    status: f.status,
+    lostKind: f.lostKind,
+    description: f.description,
+    sha256: f.contentHash,
+    bytes: f.bytes,
+    lastTimestamp: f.lastTimestamp ?? null,
+    cause: f.cause
+      ? {
+          type: f.cause.type,
+          command: f.cause.commandDisplay || f.cause.command,
+          rawCommand: f.cause.command ? displayCommand(f.cause.command, 500) : null,
+          source: f.cause.source || null,
+          sourceLabel: f.cause.sourceLabel || (f.cause.source ? sourceLabel(f.cause.source) : null),
+          session: f.cause.session || null,
+          timestamp: f.cause.timestamp ?? null,
+          file: f.cause.file || null,
+          line: f.cause.line ?? null,
+        }
+      : null,
+    evidence: serializeEvidence(eventsTimelineFor(f), targetRoot),
+  };
+}
+
+function eventsTimelineFor(f) {
+  return sortEvents(f.events || []);
+}
+
+export function resultToJson(result) {
+  return {
+    tool: "unclobber",
+    version: "0.1.0",
+    root: result.root,
+    generatedAt: result.generatedAt,
+    since: result.since,
+    session: result.session,
+    counts: result.counts,
+    topCause: result.topCause
+      ? {
+          type: result.topCause.type,
+          command: result.topCause.commandDisplay || result.topCause.command,
+          source: result.topCause.source || null,
+          sourceLabel: result.topCause.sourceLabel || (result.topCause.source ? sourceLabel(result.topCause.source) : null),
+          session: result.topCause.session || null,
+          timestamp: result.topCause.timestamp ?? null,
+          time: result.topCause.timestamp ? formatLocalTime(result.topCause.timestamp) : null,
+          file: result.topCause.file || null,
+          line: result.topCause.line ?? null,
+          undated: !!result.topCause.undated,
+        }
+      : null,
+    files: result.files.map((f) => fileToJson(f, result.root)),
+    sources: result.sources,
+    warnings: result.warnings,
+    unnamedGitObjects: result.unnamedGitObjects.map((o) => ({ sha: o.sha, type: o.type })),
+  };
+}
+
+export { eventBefore, causeMatchesTarget, escapeControl };

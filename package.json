@@ -1,0 +1,35 @@
+{
+  "name": "unclobber",
+  "version": "0.1.0",
+  "description": "Rescue files a coding agent deleted or overwrote — after the accident, with nothing installed beforehand.",
+  "type": "module",
+  "bin": {
+    "unclobber": "bin/unclobber.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "skills",
+    "docs/SPEC.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "test:watch": "node --test --watch tests/*.test.js",
+    "check": "node --check bin/unclobber.js && node --check src/*.js && node --check src/sources/*.js && npm test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "claude-code",
+    "codex",
+    "recovery",
+    "developer-tools",
+    "agent",
+    "undo",
+    "file-recovery"
+  ],
+  "license": "MIT"
+}
