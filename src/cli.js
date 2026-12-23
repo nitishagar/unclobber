@@ -3,8 +3,7 @@ import { scanProject, exitCodeForScan, fileToJson, resultToJson } from "./scan.j
 import { formatReport, formatShow } from "./report.js";
 import { restoreFromResult, formatRestore } from "./restore.js";
 import { parseSince } from "./util.js";
-
-const VERSION = "0.1.0";
+import { VERSION } from "./version.js";
 
 const HELP = `unclobber ${VERSION} — rescue files a coding agent deleted or overwrote
 
@@ -104,9 +103,21 @@ export async function main(argv = process.argv.slice(2)) {
       file = result.files.find((f) => f.path === rel);
     }
     if (!file) {
-      process.stdout.write(
-        `No lost versions found for ${positional[0]}. Run npx unclobber to list lost files, or check the path.\n`,
-      );
+      if (flags.json) {
+        const out = {
+          tool: "unclobber",
+          version: VERSION,
+          root: result.root,
+          file: null,
+          error: "not found",
+          query: positional[0],
+        };
+        process.stdout.write(JSON.stringify(out, null, 2) + "\n");
+      } else {
+        process.stdout.write(
+          `No lost versions found for ${positional[0]}. Run npx unclobber to list lost files, or check the path.\n`,
+        );
+      }
       return 1;
     }
     if (flags.json) {
@@ -140,6 +151,7 @@ export async function main(argv = process.argv.slice(2)) {
             version: VERSION,
             root: result.root,
             outDir: restored.outDir,
+            manifestPath: restored.manifestPath,
             restored: restored.restored,
             skipped: restored.skipped,
             exitCode: restored.exitCode,
