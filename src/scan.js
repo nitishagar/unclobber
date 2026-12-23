@@ -9,6 +9,7 @@ import { scanShellHistory } from "./sources/shell.js";
 import { parseCauses, causeMatchesTarget } from "./causes.js";
 import { eventBefore, expandRenames, filterRenamedSources, reconstructPath, sortEvents } from "./reconstruct.js";
 import { displayCommand, escapeControl, isInside, relPath, sha256, formatLocalTime, timeAgo } from "./util.js";
+import { VERSION } from "./version.js";
 
 export const SOURCE_LABELS = {
   "claude-log": "Claude Code",
@@ -420,6 +421,7 @@ export function fileToJson(f, targetRoot) {
           timestamp: f.cause.timestamp ?? null,
           file: f.cause.file || null,
           line: f.cause.line ?? null,
+          failed: f.cause.failed === true,
         }
       : null,
     evidence: serializeEvidence(eventsTimelineFor(f), targetRoot),
@@ -433,7 +435,7 @@ function eventsTimelineFor(f) {
 export function resultToJson(result) {
   return {
     tool: "unclobber",
-    version: "0.1.0",
+    version: VERSION,
     root: result.root,
     generatedAt: result.generatedAt,
     since: result.since,
@@ -450,6 +452,7 @@ export function resultToJson(result) {
           time: result.topCause.timestamp ? formatLocalTime(result.topCause.timestamp) : null,
           file: result.topCause.file || null,
           line: result.topCause.line ?? null,
+          failed: result.topCause.failed === true,
           undated: !!result.topCause.undated,
         }
       : null,

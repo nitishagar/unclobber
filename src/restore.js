@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { escapeControl, formatLocalTime, isInside, sha256, shellQuote } from "./util.js";
 
+const MANIFEST_NAME = "RECOVERY.md";
+
 function makeTimestamp(now) {
   const d = new Date(now);
   const p = (n) => String(n).padStart(2, "0");
@@ -10,12 +12,61 @@ function makeTimestamp(now) {
 
 function safeRelativePath(rel) {
   if (typeof rel !== "string" || rel.length === 0) throw new Error("invalid empty path");
-  if (path.isAbsolute(rel) || rel.startsWith("/") || rel.includes("\\")) throw new Error(`refusing unsafe path: ${rel}`);
+  if (path.isAbsolute(rel) || rel.startsWith("/") || (path.sep === "\\" && rel.includes("\\"))) {
+    throw new Error(`refusing unsafe path: ${rel}`);
+  }
   const parts = rel.split("/");
   for (const part of parts) {
     if (!part || part === "." || part === "..") throw new Error(`refusing unsafe path: ${rel}`);
   }
   return parts;
+}
+
+function realpathOrNull(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return null;
+  }
+}
+
+function lstatExists(p) {
+  try {
+    fs.lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// The real path p would have once its missing tail is created: resolve the nearest
+// existing ancestor (following symlinks there) and append the plain names below it.
+function futureRealPath(p) {
+  let cur = path.resolve(p);
+  const tail = [];
+  while (!fs.existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    tail.unshift(path.basename(cur));
+    cur = parent;
+  }
+  const base = realpathOrNull(cur) || cur;
+  return tail.length ? path.join(base, ...tail) : base;
+}
+
+function assertOutsideProject(realOut, { targetRoot, realRoot, outDir }) {
+  const roots = new Set(
+    [path.resolve(targetRoot), realpathOrNull(targetRoot), realRoot].filter(Boolean).map((r) => path.resolve(r)),
+  );
+  for (const root of roots) {
+    if (realOut === root || isInside(root, realOut)) {
+      throw new Error(`refusing output directory inside the project: ${outDir}`);
+    }
+  }
+  const realGit = realpathOrNull(path.join(targetRoot, ".git"));
+  if (realGit && (realOut === realGit || isInside(realGit, realOut))) {
+    throw new Error(`refusing output directory inside the project: ${outDir}`);
+  }
 }
 
 function ensureSubdir(outRoot, parts) {
@@ -49,6 +100,51 @@ function writeExclusive(file, content) {
   try {
     fs.chmodSync(file, 0o600);
   } catch {}
+}
+
+function hasContent(content) {
+  return typeof content === "string" || Buffer.isBuffer(content);
+}
+
+function contentBytes(content) {
+  return Buffer.isBuffer(content) ? content.length : Buffer.byteLength(content, "utf8");
+}
+
+function destinationParts(f) {
+  const parts = safeRelativePath(f.path);
+  const last = parts[parts.length - 1];
+  return { dirParts: parts.slice(0, -1), fileName: f.status === "Partial" ? `${last}.partial` : last };
+}
+
+// Destination clashes are decided before anything is written: exact duplicates,
+// a file that another entry needs as a directory (either way round), and the
+// manifest name. The first entry in report order wins; the loser is skipped.
+function findCollision(relOut, plannedFiles, plannedDirs) {
+  if (plannedFiles.has(relOut)) return relOut;
+  if (plannedDirs.has(relOut)) return plannedDirs.get(relOut);
+  const parts = relOut.split("/");
+  for (let i = 1; i < parts.length; i++) {
+    const parent = parts.slice(0, i).join("/");
+    if (plannedFiles.has(parent)) return parent;
+  }
+  return null;
+}
+
+function recordPlanned(relOut, plannedFiles, plannedDirs) {
+  plannedFiles.add(relOut);
+  const parts = relOut.split("/");
+  for (let i = 1; i < parts.length; i++) plannedDirs.set(parts.slice(0, i).join("/"), relOut);
+}
+
+// The manifest must never collide with a recovered file (or a directory one
+// needs): keep RECOVERY.md when it is free, otherwise take the next free name.
+function chooseManifestName(plannedFiles, plannedDirs) {
+  const taken = (name) => plannedFiles.has(name) || plannedDirs.has(name);
+  if (!taken(MANIFEST_NAME)) return MANIFEST_NAME;
+  const base = "RECOVERY.unclobber";
+  let name = `${base}.md`;
+  for (let i = 2; taken(name); i++) name = `${base}-${i}.md`;
+  return name;
 }
 
 export function restoreFromResult(result, {
@@ -88,16 +184,43 @@ export function restoreFromResult(result, {
   }
 
   const uniqueSelected = [...new Map(selected.map((f) => [f.absPath, f])).values()];
+
+  const planned = [];
+  const plannedFiles = new Set();
+  const plannedDirs = new Map();
+  for (const f of uniqueSelected) {
+    if (!hasContent(f.content)) {
+      skipped.push({ path: f.path, reason: "no content" });
+      continue;
+    }
+    let dirParts;
+    let fileName;
+    try {
+      ({ dirParts, fileName } = destinationParts(f));
+    } catch (err) {
+      skipped.push({ path: f.path, reason: err.message });
+      continue;
+    }
+    const relOut = [...dirParts, fileName].join("/");
+    const clash = findCollision(relOut, plannedFiles, plannedDirs);
+    if (clash) {
+      skipped.push({ path: f.path, reason: `destination collision with ${clash}` });
+      continue;
+    }
+    recordPlanned(relOut, plannedFiles, plannedDirs);
+    planned.push({ f, relOut, dirParts, fileName });
+  }
+
   let outDir;
   if (out) {
     outDir = path.resolve(cwd, out);
   } else {
     outDir = path.resolve(path.dirname(targetRoot), `${path.basename(targetRoot)}.unclobber-${makeTimestamp(now)}`);
   }
-  if (path.resolve(outDir) === path.resolve(targetRoot) || isInside(targetRoot, outDir) || isInside(path.join(targetRoot, ".git"), outDir)) {
-    throw new Error(`refusing output directory inside the project: ${outDir}`);
-  }
-  if (fs.existsSync(outDir)) {
+  const realRoot = result.realRoot || realpathOrNull(targetRoot);
+  const manifestName = chooseManifestName(plannedFiles, plannedDirs);
+  assertOutsideProject(futureRealPath(outDir), { targetRoot, realRoot, outDir });
+  if (fs.existsSync(outDir) || lstatExists(outDir)) {
     throw new Error(`refusing to overwrite existing output directory: ${outDir} (choose a new --out path or omit --out)`);
   }
 
@@ -108,67 +231,72 @@ export function restoreFromResult(result, {
 
   fs.mkdirSync(outDir, { mode: 0o700 });
   try {
+    assertOutsideProject(fs.realpathSync(outDir), { targetRoot, realRoot, outDir });
+  } catch (err) {
+    try {
+      fs.rmdirSync(outDir);
+    } catch {}
+    throw err;
+  }
+  try {
     fs.chmodSync(outDir, 0o700);
   } catch {}
 
   const manifestRows = [];
-  try {
-    for (const f of uniqueSelected) {
-      if (typeof f.content !== "string") {
-        skipped.push({ path: f.path, reason: "no content" });
-        continue;
-      }
-      const parts = safeRelativePath(f.path);
-      const fileName = f.status === "Partial" ? `${parts[parts.length - 1]}.partial` : parts[parts.length - 1];
-      const dirParts = parts.slice(0, -1);
+  for (const { f, relOut, dirParts, fileName } of planned) {
+    try {
       const dir = ensureSubdir(outDir, dirParts);
       const dest = path.join(dir, fileName);
       if (!isInside(outDir, dest)) throw new Error("path escapes recovery directory");
       const expectedHash = sha256(f.content);
       writeExclusive(dest, f.content);
-      const onDisk = fs.readFileSync(dest);
-      const actualHash = sha256(onDisk);
+      const actualHash = sha256(fs.readFileSync(dest));
       if (actualHash !== expectedHash) throw new Error(`checksum mismatch after writing ${f.path}`);
-      const relOut = path.relative(outDir, dest).split(path.sep).join("/");
+      const sourceEvent = f.reconstruct?.fullInfo || f.events?.filter((e) => e.kind === "full").at(-1);
+      const source = sourceEvent?.source || (f.status === "Partial" ? "fragment" : "unknown");
       restored.push({
         path: f.path,
         outPath: relOut,
         status: f.status,
-        source: f.reconstruct?.fullInfo?.source || f.events?.find((e) => e.kind === "full")?.source || "fragment",
+        source,
         sha256: expectedHash,
-        bytes: Buffer.byteLength(f.content, "utf8"),
+        bytes: contentBytes(f.content),
         timestamp: f.lastTimestamp ?? null,
       });
-      const sourceEvent = f.reconstruct?.fullInfo || f.events?.filter((e) => e.kind === "full").at(-1);
-      const source = sourceEvent?.source || (f.status === "Partial" ? "fragment" : "unknown");
       const time = f.lastTimestamp ? formatLocalTime(f.lastTimestamp) : "unknown";
       manifestRows.push(
         `| ${escapeControl(relOut).replace(/\|/g, "\\|")} | ${f.status} | ${escapeControl(source)} | ${escapeControl(time)} | \`${expectedHash}\` |`,
       );
+    } catch (err) {
+      try {
+        fs.rmSync(path.join(outDir, ...dirParts, fileName), { force: true });
+      } catch {}
+      skipped.push({ path: f.path, reason: `write failed: ${err.code || err.message}` });
     }
-    const recoveryMd = [
-      "# unclobber recovery",
-      "",
-      `Created ${formatLocalTime(now)} in a side folder. The original project was not changed.`,
-      "",
-      "| File | Label | Source | Time | SHA-256 |",
-      "|---|---|---|---|---|",
-      ...manifestRows,
-      "",
-      "These copies are verified against the hashes above. Compare before copying anything back:",
-      "",
-      "```sh",
-      `diff -r "${escapeControl(targetRoot)}" "${escapeControl(outDir)}"`,
-      "```",
-      "",
-    ].join("\n");
-    writeExclusive(path.join(outDir, "RECOVERY.md"), recoveryMd);
-  } catch (err) {
-    throw err;
   }
+
+  const manifestPath = path.join(outDir, manifestName);
+  const recoveryMd = [
+    "# unclobber recovery",
+    "",
+    `Created ${formatLocalTime(now)} in a side folder. The original project was not changed.`,
+    "",
+    "| File | Label | Source | Time | SHA-256 |",
+    "|---|---|---|---|---|",
+    ...manifestRows,
+    "",
+    "These copies are verified against the hashes above. Compare before copying anything back:",
+    "",
+    "```sh",
+    `diff -r ${shellQuote(targetRoot)} ${shellQuote(outDir)}`,
+    "```",
+    "",
+  ].join("\n");
+  writeExclusive(manifestPath, recoveryMd);
 
   return {
     outDir,
+    manifestPath,
     root: targetRoot,
     restored,
     skipped,
@@ -180,7 +308,7 @@ export function formatRestore(result) {
   const lines = [];
   if (!result.outDir) {
     lines.push("Nothing to restore. No files were changed.");
-    for (const s of result.skipped) lines.push(`SKIPPED ${s.path}: ${s.reason}`);
+    for (const s of result.skipped) lines.push(`SKIPPED ${escapeControl(s.path)}: ${escapeControl(s.reason)}`);
     return lines.join("\n") + "\n";
   }
   const total = result.restored.length + result.skipped.length;
@@ -192,10 +320,10 @@ export function formatRestore(result) {
   for (const r of result.restored) {
     lines.push(`  ${r.status.padEnd(7)} ${escapeControl(r.outPath)}   sha256 ${r.sha256.slice(0, 12)}  ${escapeControl(r.source)}`);
   }
-  for (const s of result.skipped) lines.push(`  NOT RESTORED ${escapeControl(s.path)}: ${s.reason}`);
+  for (const s of result.skipped) lines.push(`  NOT RESTORED ${escapeControl(s.path)}: ${escapeControl(s.reason)}`);
   if (result.root && result.root !== result.outDir) {
-    lines.push(`Compare before copying anything back: diff -r ${shellQuote(result.root)} ${shellQuote(result.outDir)}`);
+    lines.push(`Compare before copying anything back: diff -r ${escapeControl(shellQuote(result.root))} ${escapeControl(shellQuote(result.outDir))}`);
   }
-  lines.push(`Recovery notes: ${path.join(result.outDir, "RECOVERY.md")}`);
+  lines.push(`Recovery notes: ${escapeControl(result.manifestPath || path.join(result.outDir, MANIFEST_NAME))}`);
   return lines.join("\n") + "\n";
 }

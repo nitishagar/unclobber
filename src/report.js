@@ -25,17 +25,27 @@ function causeMeta(c) {
   return [label, session, when].filter(Boolean).join(", ");
 }
 
+function causeKind(c) {
+  if (c.failed) return "Possible cause (command reported an error)";
+  return c.timestamp == null ? "Possible cause" : "Likely cause";
+}
+
 function causeLine(result) {
   const c = result.topCause;
   if (!c) return "Likely cause: unknown (no destructive command found)";
   const cmd = displayCommand(c.commandDisplay || c.command || "", 100);
-  return `${c.timestamp == null ? "Possible cause" : "Likely cause"}: ${cmd}   ${causeMeta(c)}`;
+  return `${causeKind(c)}: ${cmd}   ${causeMeta(c)}`;
 }
 
 function causeText(c) {
   if (!c) return null;
   const cmd = displayCommand(c.commandDisplay || c.command || "", 90);
-  return `${c.timestamp == null ? "Possible cause" : "Cause"}: ${cmd}   ${causeMeta(c)}`;
+  const prefix = c.failed
+    ? "Possible cause (command reported an error)"
+    : c.timestamp == null
+      ? "Possible cause"
+      : "Cause";
+  return `${prefix}: ${cmd}   ${causeMeta(c)}`;
 }
 
 function sameCause(a, b) {
@@ -65,6 +75,7 @@ export function formatReport(result, opts = {}) {
   if (counts.lost === 0) {
     lines.push(`No lost files found in ${escapeControl(result.root)} (this does not prove nothing was lost).`);
     lines.push("Check you scanned the right folder, or try --since <time> to include older evidence.");
+    if (result.unnamedGitObjects.length) lines.push(`Unnamed git objects: ${result.unnamedGitObjects.length} (not counted)`);
     if (result.warnings.length) lines.push(`Not scanned: ${result.warnings.map(escapeControl).join(" · ")}`);
     lines.push("Nothing was changed.");
     return lines.join("\n") + "\n";
@@ -92,7 +103,7 @@ export function formatReport(result, opts = {}) {
   }
   if (result.unnamedGitObjects.length) lines.push(`Unnamed git objects: ${result.unnamedGitObjects.length} (not counted)`);
   if (result.warnings.length) lines.push(`Not scanned: ${result.warnings.map(escapeControl).join(" · ")}`);
-  lines.push(`Nothing was changed. Next: ${nextRestoreCommand(result, opts)}`);
+  lines.push(`Nothing was changed. Next: ${escapeControl(nextRestoreCommand(result, opts))}`);
   return lines.join("\n") + "\n";
 }
 
@@ -105,7 +116,8 @@ export function formatShow(result, file) {
   if (j.sha256) lines.push(`SHA-256: ${j.sha256} (${j.bytes} bytes)`);
   if (j.cause) {
     const where = [j.cause.sourceLabel || sourceLabel(j.cause.source), j.cause.session ? `session ${String(j.cause.session).slice(0, 8)}` : "", j.cause.timestamp ? formatLocalTime(j.cause.timestamp) : "undated"].filter(Boolean).join(", ");
-    lines.push(`Cause: ${displayCommand(j.cause.command || "", 140)}   ${where}`);
+    const failed = file.cause?.failed ? " (command reported an error)" : "";
+    lines.push(`Cause${failed}: ${displayCommand(j.cause.command || "", 140)}   ${where}`);
   }
   lines.push("Evidence:");
   const evs = [...j.evidence].sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0));
