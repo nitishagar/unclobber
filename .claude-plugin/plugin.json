@@ -1,0 +1,14 @@
+{
+  "name": "unclobber",
+  "displayName": "unclobber",
+  "version": "0.1.0",
+  "description": "Rescue files a coding agent deleted or overwrote: scan local agent logs, editor history and git, then restore into a side folder.",
+  "author": {
+    "name": "Nitish Agarwal",
+    "url": "https://github.com/nitishagar"
+  },
+  "homepage": "https://unclobber.applair.in",
+  "repository": "https://github.com/nitishagar/unclobber",
+  "license": "MIT",
+  "keywords": ["recovery", "claude-code", "codex", "file-recovery", "undo"]
+}

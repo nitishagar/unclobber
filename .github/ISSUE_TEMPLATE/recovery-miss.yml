@@ -1,0 +1,53 @@
+name: Recovery miss
+description: A file you expected to recover was not found, or came back Partial/Gone.
+title: "[recovery] "
+labels: ["recovery"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Never paste raw agent logs, session files, secrets, or private source code here.**
+        Describe the source and the redacted report line instead. For a security problem use
+        [private vulnerability reporting](https://github.com/nitishagar/unclobber/security/advisories/new).
+  - type: input
+    id: version
+    attributes:
+      label: unclobber version
+      placeholder: unclobber 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: source
+    attributes:
+      label: Which source should have had the file?
+      multiple: true
+      options:
+        - Claude Code logs
+        - Claude file history
+        - Codex logs
+        - Git
+        - VS Code / Cursor history
+        - Shell history
+        - Not sure
+  - type: input
+    id: label
+    attributes:
+      label: What the report said for that path
+      description: The redacted FULL/PARTIAL/GONE line, or "not listed".
+      placeholder: PARTIAL  src/db.ts  Read lines 1-200 only
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected to recover, and why
+      description: For example "a full copy exists in editor history". No file contents needed.
+    validations:
+      required: true
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Before submitting
+      options:
+        - label: I removed secrets, raw agent logs and private source from this report.
+          required: true

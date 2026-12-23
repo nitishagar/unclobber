@@ -1,0 +1,15 @@
+{
+  "name": "unclobber",
+  "description": "Rescue files a coding agent deleted or overwrote.",
+  "owner": {
+    "name": "Nitish Agarwal",
+    "url": "https://github.com/nitishagar"
+  },
+  "plugins": [
+    {
+      "name": "unclobber",
+      "source": ".",
+      "description": "Scan for files an agent deleted or overwrote and restore them into a side folder."
+    }
+  ]
+}
