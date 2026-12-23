@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { at, cleanup, claudeWriteLog, git, initGitRepo, makeWorkspace, parseJson, ROOT, runCli, sha256, toolUse, writeFiles } from "./helpers.js";
+import { at, cleanup, claudeWriteLog, git, initGitRepo, makeWorkspace, parseJson, ROOT, runCli, sha256, toolResult, toolUse, writeFiles } from "./helpers.js";
 import { applyPatches, expandRenames, filterRenamedSources, reconstructPath } from "../src/reconstruct.js";
 import { buildCauses, compareCausePriority, groupEventsByPath, markMovedTo, selectTopCause } from "../src/scan.js";
 import { displayCommand, readTextFile } from "../src/util.js";
@@ -11,6 +11,16 @@ import { displayCommand, readTextFile } from "../src/util.js";
 function run(cwd, args, opts = {}) {
   const r = spawnSync(args[0], args.slice(1), { cwd, encoding: "utf8", ...opts });
   if (r.status !== 0) throw new Error(`${args.join(" ")} failed: ${r.stderr}`);
+  return r;
+}
+
+function commitAt(cwd, iso, message) {
+  const r = spawnSync("git", ["commit", "-q", "-m", message], {
+    cwd,
+    encoding: "utf8",
+    env: { ...process.env, GIT_AUTHOR_DATE: iso, GIT_COMMITTER_DATE: iso },
+  });
+  if (r.status !== 0) throw new Error(`commit failed: ${r.stderr}`);
   return r;
 }
 
@@ -555,6 +565,95 @@ test("Rename: a real mv fixture suppresses the source and a reset cause stays on
     const lost = [{ path: "old.ts", absPath: oldAbs, lostKind: "missing", cause: resetCause, events: [] }];
     const records = [{ src: oldAbs, dest: newAbs, timestamp: 2, seq: 2, event: { kind: "rename", timestamp: 2, seq: 2 } }];
     assert.deepEqual(filterRenamedSources(lost, records, (p) => fs.existsSync(p)), []);
+  } finally {
+    cleanup(ws);
+  }
+});
+
+// ------------------------------------------------------------------ review round 1
+
+test("Replay: a read before a later edit does not downgrade the edited result", () => {
+  const ws = makeWorkspace();
+  try {
+    const a = path.join(ws.project, "a.ts");
+    claudeWriteLog(ws, [
+      toolUse("w", "Write", { file_path: a, content: "one\ntwo\n" }, 0, ws.project),
+      toolResult("w", "ok", 1, ws.project),
+      toolUse("r", "Read", { file_path: a }, 2, ws.project),
+      toolResult("r", "1\tone\n2\ttwo", 3, ws.project),
+      toolUse("e", "Edit", { file_path: a, old_string: "two", new_string: "TWO" }, 4, ws.project),
+      toolResult("e", "ok", 5, ws.project),
+      toolUse("s", "Bash", { command: "rm a.ts" }, 9, ws.project),
+      toolResult("s", "", 10, ws.project),
+    ]);
+    const j = parseJson(runCli(ws, ["--json", ws.project]).stdout);
+    const f = j.files.find((x) => x.path === "a.ts");
+    assert.ok(f, JSON.stringify(j.files));
+    assert.equal(f.status, "Full");
+    assert.equal(f.sha256, sha256("one\nTWO\n"));
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test("Replay: a read after the last edit that disagrees stays Partial", () => {
+  const res = reconstructPath([
+    { kind: "full", content: "one\ntwo\n", timestamp: 1, seq: 1, source: "test" },
+    { kind: "patch", patches: [{ old: "two", new: "TWO" }], timestamp: 2, seq: 2, source: "test" },
+    { kind: "fragment", content: "one\nDIFFERENT\n", timestamp: 3, seq: 3, source: "test" },
+  ]);
+  assert.equal(res.label, "Partial");
+});
+
+test("Order: a reset over uncommitted work keeps the newer logged content and the reset cause", () => {
+  const ws = makeWorkspace();
+  try {
+    initGitRepo(ws.project);
+    writeFiles(ws.project, { "k": "k" });
+    git(ws.project, ["add", "."]);
+    commitAt(ws.project, "2026-12-23T09:00:00Z", "i");
+    const a = path.join(ws.project, "a.ts");
+    fs.writeFileSync(a, "v1\n");
+    git(ws.project, ["add", "."]);
+    commitAt(ws.project, "2026-12-23T09:30:00Z", "v1");
+    fs.writeFileSync(a, "v2\n");
+    claudeWriteLog(ws, [
+      toolUse("w", "Write", { file_path: a, content: "v2\n" }, 0, ws.project),
+      toolResult("w", "ok", 1, ws.project),
+    ]);
+    git(ws.project, ["reset", "-q", "--hard", "HEAD~1"]);
+    const j = parseJson(runCli(ws, ["--json", ws.project]).stdout);
+    const f = j.files.find((x) => x.path === "a.ts");
+    assert.ok(f, JSON.stringify(j.files));
+    assert.equal(f.sha256, sha256("v2\n"));
+    assert.match(f.cause.command, /git reset/);
+  } finally {
+    cleanup(ws);
+  }
+});
+
+test("Git: a configured gpg program is not executed during a scan", () => {
+  const ws = makeWorkspace();
+  try {
+    const marker = path.join(ws.base, "gpg-ran");
+    const gpg = path.join(ws.base, "gpg.sh");
+    writeExecutable(
+      gpg,
+      `#!/bin/sh\necho "$*" >> ${JSON.stringify(marker)}\ncat >/dev/null\necho "[GNUPG:] SIG_CREATED x" >&2\nprintf -- '-----BEGIN PGP SIGNATURE-----\\n\\nx\\n-----END PGP SIGNATURE-----\\n'\n`,
+    );
+    run(ws.project, ["git", "init", "-q"]);
+    run(ws.project, ["git", "config", "user.name", "T"]);
+    run(ws.project, ["git", "config", "user.email", "t@example.com"]);
+    run(ws.project, ["git", "config", "gpg.program", gpg]);
+    run(ws.project, ["git", "config", "log.showSignature", "true"]);
+    writeFiles(ws.project, { "k": "k" });
+    run(ws.project, ["git", "add", "."]);
+    run(ws.project, ["git", "commit", "-S", "-qm", "i"]);
+    fs.rmSync(marker, { force: true });
+    fs.rmSync(path.join(ws.project, "k"));
+    const scan = runCli(ws, ["--json", ws.project]);
+    assert.equal(scan.status, 0, scan.stderr);
+    assert.equal(fs.existsSync(marker), false, "the configured gpg program was executed during a scan");
   } finally {
     cleanup(ws);
   }

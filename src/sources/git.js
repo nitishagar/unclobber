@@ -9,7 +9,7 @@ const MAX_WORKTREE_CONTENT_BYTES = 64 * 1024 * 1024;
 const BLOB_CACHE_BYTES = 64 * 1024 * 1024;
 
 function git(cwd, args, { maxBuffer = MAX_CONTENT_BYTES + 1024 * 1024, timeout = 30_000, encoding = "utf8" } = {}) {
-  return spawnSync("git", ["-C", cwd, "-c", "core.fsmonitor=false", ...args], {
+  return spawnSync("git", ["-C", cwd, "-c", "core.fsmonitor=false", "-c", "log.showSignature=false", ...args], {
     encoding,
     env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1" },
     maxBuffer,
@@ -89,6 +89,20 @@ export function scanGit({ targetRoot, realRoot, knownPaths = new Set(), home = p
     const root = roots.find((r) => isInside(r, abs));
     return { abs, root };
   };
+  // Plumbing only: read the commit object instead of a pretty format, so no signature
+  // display, pager or format config can run anything.
+  const commitTimeCache = new Map();
+  const commitTime = (rev) => {
+    if (commitTimeCache.has(rev)) return commitTimeCache.get(rev);
+    const r = git(repoRoot, ["cat-file", "commit", rev]);
+    let t = null;
+    if (r.status === 0) {
+      const m = /^committer .*? (\d+) [+-]\d{4}$/m.exec(String(r.stdout));
+      if (m) t = Number(m[1]) * 1000;
+    }
+    commitTimeCache.set(rev, t);
+    return t;
+  };
   const addTreeEvents = (treeish, meta, { onlyMissing = false } = {}) => {
     const r = git(repoRoot, ["ls-tree", "-r", "-z", treeish]);
     if (r.status !== 0) return;
@@ -129,8 +143,7 @@ export function scanGit({ targetRoot, realRoot, knownPaths = new Set(), home = p
   let headTimestamp = null;
   const headCheck = git(repoRoot, ["rev-parse", "--verify", "HEAD"]);
   if (headCheck.status === 0) {
-    const ct = Number(String(git(repoRoot, ["show", "-s", "--format=%ct", "HEAD"]).stdout || "").trim()) * 1000;
-    headTimestamp = Number.isFinite(ct) && ct > 0 ? ct : null;
+    headTimestamp = commitTime("HEAD");
     addTreeEvents("HEAD", { source: "git-head", label: "git HEAD", timestamp: headTimestamp, ref: "HEAD", includeExistingKnown: true });
   }
   const indexRes = git(repoRoot, ["ls-files", "--stage", "-z"]);
@@ -175,18 +188,10 @@ export function scanGit({ targetRoot, realRoot, knownPaths = new Set(), home = p
   }
   if (commitSet.size) {
     const shas = [...commitSet.keys()].slice(0, 60);
-    const info = git(repoRoot, ["show", "-s", "--format=%H %ct", ...shas]);
-    const tsBySha = new Map();
-    if (info.status === 0) {
-      for (const line of String(info.stdout).split("\n")) {
-        const [sha, ct] = line.trim().split(/\s+/);
-        if (sha && ct) tsBySha.set(sha, Number(ct) * 1000);
-      }
-    }
     for (const sha of shas) {
       const source = commitSet.get(sha);
       const label = source === "git-stash" ? "git stash" : "git reflog";
-      const ts = tsBySha.get(sha) ?? null;
+      const ts = commitTime(sha);
       let treeishes = [sha];
       if (source === "git-stash") {
         // A stash commit's parents hold the index and (with -u) untracked files.
@@ -262,10 +267,11 @@ export function scanGit({ targetRoot, realRoot, knownPaths = new Set(), home = p
           const content = readBlob(ent.sha);
           if (content == null) continue;
           const command = `git reset: ${cur.subject.replace(/^reset:\s*/, "")}`;
+          const prevTime = commitTime(prev.sha);
           events.push({
             source: "git-reflog",
             session: null,
-            timestamp: cur.time,
+            timestamp: prevTime ?? cur.time,
             file: null,
             line: null,
             cwd: repoRoot,
@@ -309,7 +315,7 @@ export function scanGit({ targetRoot, realRoot, knownPaths = new Set(), home = p
     if (type !== "tree" && type !== "commit") continue;
     const r = git(repoRoot, ["ls-tree", "-r", "-z", sha]);
     if (r.status !== 0) continue;
-    const ts = type === "commit" ? Number(String(git(repoRoot, ["show", "-s", "--format=%ct", sha]).stdout || "").trim()) * 1000 : null;
+    const ts = type === "commit" ? commitTime(sha) : null;
     for (const ent of parseLsTreeZ(r.stdout)) {
       const mapped = relToTarget(ent.rel);
       if (!mapped) continue;

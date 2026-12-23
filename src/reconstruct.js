@@ -151,6 +151,7 @@ export function reconstructPath(inputEvents) {
   let hasPatchWithoutBase = false;
   let changedAfterFull = false;
   let deletedAfterFull = false;
+  let inconsistentFragment = false;
   const versions = [];
   const fragments = [];
   let lastEvent = null;
@@ -166,6 +167,7 @@ export function reconstructPath(inputEvents) {
       failedPatch = false;
       changedAfterFull = false;
       deletedAfterFull = false;
+      inconsistentFragment = false;
       versions.push(ev);
     } else if (ev.kind === "patch") {
       if (current === null) {
@@ -182,6 +184,8 @@ export function reconstructPath(inputEvents) {
         }
       }
     } else if (ev.kind === "fragment" && ev.content != null) {
+      // Compare with the content as it was when this read happened, before later patches.
+      if (current !== null && !fragmentConsistent(current, ev.content)) inconsistentFragment = true;
       fragments.push(ev);
     } else if (ev.kind === "changed") {
       lastExistence = ev;
@@ -193,8 +197,6 @@ export function reconstructPath(inputEvents) {
   }
 
   const lastTime = events.reduce((m, e) => (Number.isFinite(e.timestamp) && e.timestamp > m ? e.timestamp : m), 0) || null;
-  const laterFragments = fullInfo ? fragments.filter((f) => eventBefore(fullInfo, f)) : [];
-  const inconsistentFragment = current !== null && laterFragments.some((f) => !fragmentConsistent(current, f.content));
   if (current !== null) {
     let description = baseLabel;
     if (edits > 0) description += ` + ${edits} edit${edits === 1 ? "" : "s"}`;
